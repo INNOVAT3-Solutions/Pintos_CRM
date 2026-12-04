@@ -15,7 +15,7 @@ import { propertyTiming, timeHistory } from "@/lib/jobs/timing";
 import { PropertyOptions } from "@/components/property-options";
 import { PhotoFile } from "@/components/photo-file";
 import { photoFile } from "@/lib/photos/server";
-import { Card, Pill, SectionLabel } from "@/components/ui";
+import { BrandRule, Card, Pill, SectionLabel } from "@/components/ui";
 import { subtotal } from "@/lib/estimates/pricing";
 import { SyncBar } from "@/components/sync-bar";
 import { DetailsForm } from "./details-form";
@@ -128,6 +128,7 @@ export default async function CustomerPage({ params, searchParams }: { params: P
       <header className="mt-2.5 mb-3 flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0">
           <h1 className="font-display text-[25px] leading-tight font-extrabold tracking-[-0.3px] text-balance text-ink md:text-[27px]">{c.name}</h1>
+          <BrandRule />
           <div className="mt-1 flex flex-wrap gap-x-4 gap-y-1 text-[13.5px] font-semibold text-muted">
             {profile.address && (
               <span className="flex items-center gap-1">

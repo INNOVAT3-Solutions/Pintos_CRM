@@ -964,7 +964,7 @@ export function EstimateBuilder({
 
       {/* ---- summary / actions ---- */}
       <div className="flex flex-col gap-3.5 xl:sticky xl:top-4">
-        <div className="rounded-2xl bg-gradient-to-br from-navy to-[#16406B] p-[18px] text-white shadow-[0_10px_28px_rgba(10,27,46,0.22)]">
+        <div className="brand-texture rounded-2xl bg-gradient-to-br from-navy to-[#16406B] p-[18px] text-white shadow-[0_10px_28px_rgba(10,27,46,0.22)]">
           <div className="flex items-center justify-between">
             <div className="text-[11px] font-extrabold tracking-[1px] text-[#8FA9C2]">
               {estNumber ? `ESTIMATE #${estNumber}` : "NEW ESTIMATE"}
@@ -1037,7 +1037,7 @@ export function EstimateBuilder({
           {!locked && (
             <div className="mt-4 flex flex-col gap-2">
               <Button disabled={pending || !customer || !todayIdx.length} onClick={() => save("send")}>
-                {pending ? "Working…" : isSent ? (dirty ? "Save & update customer's page" : "Re-send / refresh link") : "Save & send to customer"}
+                {pending ? "Working…" : isSent ? (dirty ? "Save & update customer's page" : "Refresh the customer's link") : "Save & get customer link"}
               </Button>
               <button
                 type="button"
@@ -1120,6 +1120,11 @@ export function EstimateBuilder({
                 </>
               )}
             </div>
+            {!locked && customer && (
+              <p className="mt-2 text-[11.5px] font-semibold text-muted" data-testid="send-to">
+                Email and text go to <b className="text-ink-2">{customer.name}</b>, the customer on this estimate. The buttons above only update the link — they don&apos;t message anyone.
+              </p>
+            )}
             {preview && (
               <div className="mt-3 space-y-2">
                 <MessagePreview channel={preview.channel} to={preview.to ?? ""} subject={preview.subject} text={preview.text ?? ""} />

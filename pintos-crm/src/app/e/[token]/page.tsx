@@ -1,8 +1,10 @@
 import { eq } from "drizzle-orm";
 import { getDb, schema } from "@/lib/db";
+import { getCurrentUser } from "@/lib/auth";
 import { customerViewProps } from "@/lib/estimates/customer-view";
 import { CustomerPageShell } from "@/components/customer-page-shell";
 import { CustomerEstimate } from "./customer-estimate";
+import { StaffBar } from "./staff-bar";
 
 export const dynamic = "force-dynamic";
 export const metadata = { title: "Your estimate · Pinto's Pressure Washing", robots: { index: false, follow: false } };
@@ -25,14 +27,22 @@ export default async function PublicEstimatePage({ params }: { params: Promise<{
     );
   }
 
+  // Someone signed in to the CRM (e.g. Nick showing it on his tablet): give them a way back, and
+  // don't count their visit as the customer opening the link.
+  const staff = await getCurrentUser();
+  const [contact] = staff
+    ? await db.select({ name: schema.ghlContacts.name }).from(schema.ghlContacts).where(eq(schema.ghlContacts.id, est.contactId))
+    : [];
+
   // First open by the customer.
-  if (est.status === "sent") {
+  if (est.status === "sent" && !staff) {
     await db.update(schema.estimates).set({ status: "viewed", viewedAt: new Date() }).where(eq(schema.estimates.id, est.id));
   }
 
   return (
     <CustomerPageShell footer={false}>
-      <CustomerEstimate {...(await customerViewProps({ ...est, status: est.status === "sent" ? "viewed" : est.status }))} />
+      {staff && <StaffBar contactId={est.contactId} customerName={contact?.name || "customer"} estimateId={est.id} estimateNumber={est.number} />}
+      <CustomerEstimate {...(await customerViewProps({ ...est, status: est.status === "sent" && !staff ? "viewed" : est.status }))} />
     </CustomerPageShell>
   );
 }

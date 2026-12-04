@@ -7,7 +7,7 @@ import { getFinancials } from "@/lib/financials/server";
 import { ensureFresh } from "@/lib/sync";
 import { subtotal } from "@/lib/estimates/pricing";
 import { ago, easternParts, fmtDate, money, startOfMonthEastern, startOfYearEastern } from "@/lib/format";
-import { Card, Pill, SectionLabel } from "@/components/ui";
+import { BrandRule, Card, Pill, SectionLabel } from "@/components/ui";
 import { ScheduleCalendar } from "@/components/schedule/schedule-calendar";
 
 export const metadata = { title: "Dashboard" };
@@ -80,6 +80,7 @@ export default async function DashboardPage({ searchParams }: { searchParams: Pr
           <h1 className="font-display text-[27px] font-extrabold tracking-[-0.3px] text-ink">
             {greeting()}, {me.name.split(" ")[0]}.
           </h1>
+          <BrandRule />
           <div className="mt-0.5 text-[13.5px] font-semibold text-muted">
             Here&apos;s how Pinto&apos;s is doing {ytd ? `in ${year} so far` : "this month"}.
             {sync?.lastError && <span className="ml-2 text-warn">GHL sync problem — some numbers may be out of date.</span>}

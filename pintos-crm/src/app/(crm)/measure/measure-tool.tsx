@@ -837,7 +837,7 @@ export function MeasureTool({
           id="measure-result"
           // The walkthrough asks the questions; this panel appears for the measuring itself (and stays for any save message).
           hidden={!!customer && ((surface === "windows" && !saved?.error) || (!surface && step < CHECKLIST.length && !saved))}
-          className="scroll-mt-3 rounded-2xl bg-gradient-to-br from-navy to-[#16406B] p-[18px] shadow-[0_10px_28px_rgba(10,27,46,0.22)]">
+          className="brand-texture scroll-mt-3 rounded-2xl bg-gradient-to-br from-navy to-[#16406B] p-[18px] shadow-[0_10px_28px_rgba(10,27,46,0.22)]">
           <div className="text-[11px] font-extrabold tracking-[1px] text-[#8FA9C2]">{surface === "windows" ? "WINDOW COUNT" : counting ? "COUNT" : lineOnly ? "MEASURED LENGTH" : "MEASURED AREA"}</div>
           <div className="my-1 font-display text-[32px] font-extrabold text-[#F9A03F]" data-testid="measured-area">
             {result.sqft > 0 && surface ? fmtQty(surface, result.sqft) : "—"}

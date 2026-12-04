@@ -81,7 +81,7 @@ export function JobSections({
     <div className="flex flex-col gap-3.5" data-testid="job-sections">
       {open ? (
         /* ---- the one thing on screen while a section runs ---- */
-        <div ref={hero} className="scroll-mt-4 rounded-2xl bg-navy p-5 text-white shadow-[var(--shadow-card)]">
+        <div ref={hero} className="brand-texture scroll-mt-4 rounded-2xl bg-navy p-5 text-white shadow-[var(--shadow-card)]">
           <div className="text-[11px] font-extrabold tracking-[1px] text-white/70 uppercase">Now washing</div>
           <div className="text-[19px] leading-tight font-extrabold">
             {open.service} · {open.place}

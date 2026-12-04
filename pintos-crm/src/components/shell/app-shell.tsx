@@ -54,7 +54,9 @@ export function AppShell({
         />
       )}
 
-      <div className="flex min-w-0 flex-1 flex-col">
+      <div className="relative flex min-w-0 flex-1 flex-col">
+        {/* Pinto's house and sunset, very faint behind the page. Cards are opaque, so it only shows in the gaps. */}
+        <div aria-hidden className="brand-watermark no-print pointer-events-none absolute right-4 bottom-[calc(76px+env(safe-area-inset-bottom))] w-[min(56vw,230px)] md:right-8 md:bottom-6 md:w-[420px]" />
         <header className="no-print shrink-0 border-b border-line bg-white/95 pt-[env(safe-area-inset-top)] backdrop-blur">
           <div className="flex h-[60px] items-center gap-1.5 px-2 md:gap-3.5 md:px-[22px]">
             {/* Phones: menu · Pintos brand · search · new estimate */}
@@ -108,7 +110,7 @@ export function AppShell({
           )}
         </header>
 
-        <main className="min-w-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain">{children}</main>
+        <main className="relative min-w-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain">{children}</main>
 
         <BottomNav badges={allBadges} />
       </div>
