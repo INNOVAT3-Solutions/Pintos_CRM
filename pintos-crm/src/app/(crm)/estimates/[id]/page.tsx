@@ -1,6 +1,6 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { eq } from "drizzle-orm";
+import { count, eq } from "drizzle-orm";
 import { requireUser } from "@/lib/auth";
 import { env } from "@/lib/env";
 import { getDb, schema } from "@/lib/db";
@@ -10,6 +10,7 @@ import { fmtDateTime } from "@/lib/format";
 import { syncPayment } from "@/lib/payments/server";
 import { PageHeader } from "@/components/ui";
 import { EstimateBuilder } from "../builder";
+import { ReopenButton } from "./reopen-button";
 import { loadPrefill, toBuilder } from "../load";
 
 export const metadata = { title: "Estimate" };
@@ -42,6 +43,9 @@ export default async function EstimatePage({ params }: { params: Promise<{ id: s
     est.paidAt && `paid online ${fmtDateTime(est.paidAt)}${est.payMode === "test" ? " (test mode)" : ""}`,
   ].filter(Boolean);
   const awaitingPay = est.status === "accepted" && !est.paidAt && est.payUrl;
+  // Admins can undo a customer's answer (e.g. accepted by mistake) while nothing was paid.
+  const canReopen = me.role === "admin" && (est.status === "accepted" || est.status === "declined") && !est.paidAt;
+  const jobCount = canReopen ? (await db.select({ n: count() }).from(schema.jobs).where(eq(schema.jobs.estimateId, est.id)))[0].n : 0;
 
   return (
     <div className="mx-auto max-w-[1340px] px-4 pt-6 pb-11 md:px-7">
@@ -59,6 +63,7 @@ export default async function EstimatePage({ params }: { params: Promise<{ id: s
             to copy the link and send it to the customer.
           </p>
         )}
+        {me.role === "admin" && <ReopenButton id={est.id} number={est.number} status={est.status} jobCount={jobCount} show={canReopen} />}
       </div>
       <EstimateBuilder
         mapsKey={env().GOOGLE_MAPS_API_KEY}

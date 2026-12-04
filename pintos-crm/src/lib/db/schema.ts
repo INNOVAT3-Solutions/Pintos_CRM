@@ -341,6 +341,8 @@ export interface EstimateChoice {
   /** When they ticked "I agree" to the terms & conditions (ISO), and which version of the terms. */
   termsAcceptedAt?: string;
   termsVersion?: string | null;
+  /** The estimate's lines before accepting rewrote them (extras/package merged in), so it can be reopened exactly. */
+  linesBefore?: EstimateLine[];
 }
 
 export const estimates = pgTable(

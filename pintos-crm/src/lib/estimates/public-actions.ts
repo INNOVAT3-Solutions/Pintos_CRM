@@ -131,6 +131,7 @@ export async function acceptEstimate(input: z.infer<typeof acceptSchema>): Promi
     signature: v.signature,
     termsAcceptedAt: acceptance.termsText ? new Date().toISOString() : undefined,
     termsVersion: acceptance.termsText ? acceptance.termsUpdatedAt : null,
+    linesBefore: est.lines,
   };
 
   const db = await getDb();
