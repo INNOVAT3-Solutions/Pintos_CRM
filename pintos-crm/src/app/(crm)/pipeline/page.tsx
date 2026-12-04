@@ -8,8 +8,8 @@ import { Board } from "./board";
 
 export const metadata = { title: "Pipeline" };
 
-export default async function PipelinePage({ searchParams }: { searchParams: Promise<{ p?: string }> }) {
-  const { p } = await searchParams;
+export default async function PipelinePage({ searchParams }: { searchParams: Promise<{ p?: string; tab?: string }> }) {
+  const { p, tab } = await searchParams;
   const sync = await ensureFresh();
   const board = await getBoard(p);
   const open = board.cards.filter((c) => c.status === "open");
@@ -23,7 +23,7 @@ export default async function PipelinePage({ searchParams }: { searchParams: Pro
             <span>
               {open.length} open deal{open.length === 1 ? "" : "s"} · {money(open.reduce((s, c) => s + c.value, 0))}
               <span className="hidden md:inline"> · drag a card or press → to move it</span>
-              <span className="md:hidden"> · pick a stage below</span>
+              <span className="md:hidden"> · pick a tab, then a stage</span>
             </span>
             <SyncBar lastSyncAt={sync.lastSyncAt?.toISOString() ?? null} lastError={sync.lastError} />
           </div>
@@ -48,7 +48,7 @@ export default async function PipelinePage({ searchParams }: { searchParams: Pro
       />
 
       {board.pipeline ? (
-        <Board key={board.pipeline.id} stages={board.pipeline.stages} initialCards={board.cards} />
+        <Board key={board.pipeline.id} stages={board.pipeline.stages} initialCards={board.cards} initialTab={tab} />
       ) : (
         <Card className="max-w-[560px]">
           <p className="text-[13.5px] font-semibold text-ink-2">

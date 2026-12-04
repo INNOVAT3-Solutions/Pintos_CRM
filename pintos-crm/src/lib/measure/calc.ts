@@ -79,6 +79,8 @@ export interface MeasureInput {
   houseMethod: HouseMethod;
   /** Roof from Google Solar instead of an outline. */
   solar?: { sqft: number; segments: number } | null;
+  /** Windows / counts: how many were counted on site (no outline). */
+  count?: number;
 }
 
 export interface MeasureResult {
@@ -99,6 +101,17 @@ export function computeMeasurement(input: MeasureInput): MeasureResult {
   const footprint = points.length >= 3 ? areaSqft(points) : 0;
   const perim = points.length >= 3 ? perimeterFt(points) : 0;
   const base = { footprintSqft: Math.round(footprint), perimeterFt: Math.round(perim), livingSqft: null as number | null };
+
+  if (isCounted(surface)) {
+    const c = Math.max(0, Math.round(input.count ?? 0));
+    const what = surface === "windows" ? ` window${c === 1 ? "" : "s"}` : "";
+    return { footprintSqft: 0, perimeterFt: 0, livingSqft: null, sqft: c, method: c ? `Counted on site: ${c}${what}` : "" };
+  }
+  if (surface === "length") {
+    // An open line along the fence / gutter run; every tapped point adds a segment.
+    const ft = points.length >= 2 ? perimeterFt(points, false) : 0;
+    return { footprintSqft: 0, perimeterFt: Math.round(ft), livingSqft: null, sqft: Math.round(ft), method: ft ? `Line on the map: ${points.length - 1} segment${points.length === 2 ? "" : "s"}` : "" };
+  }
 
   if (surface === "roof" && solar && points.length < 3) {
     return { ...base, sqft: Math.round(solar.sqft), method: `Google Solar: sloped area of all ${solar.segments} roof planes` };
@@ -139,8 +152,27 @@ export const SURFACE_LABEL: Record<Surface, string> = {
   driveway: "Driveway",
   patio: "Patio / pool deck",
   walkway: "Walkway / sidewalk",
+  windows: "Windows",
+  length: "Length (fence, gutters…)",
+  count: "Count (solar panels…)",
   other: "Other area",
 };
+
+/** Surfaces that are counted rather than outlined on the map. */
+export const isCounted = (s: Surface) => s === "windows" || s === "count";
+/** Measured as a line on the map (feet), not an outline. */
+export const isLength = (s: Surface) => s === "length";
+/** Named by the worker ("Fence", "Solar panels"): the type alone says nothing. */
+export const needsName = (s: Surface) => s === "length" || s === "count";
+
+/** "1,234 sq ft", "140 ft", "24 windows" or "12" for other counts. */
+export function fmtQty(surface: Surface, qty: number): string {
+  const q = qty.toLocaleString("en-US");
+  if (surface === "windows") return `${q} window${qty === 1 ? "" : "s"}`;
+  if (surface === "count") return q;
+  if (surface === "length") return `${q} ft`;
+  return `${q} sq ft`;
+}
 
 /** Display name for a measured area: its own name if given, else the surface type. */
 export const areaName = (m: { surface: Surface; label?: string | null }) => m.label?.trim() || SURFACE_LABEL[m.surface];

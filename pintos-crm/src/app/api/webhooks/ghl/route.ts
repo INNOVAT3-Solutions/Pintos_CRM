@@ -4,12 +4,17 @@ import { eq } from "drizzle-orm";
 import { getDb, schema } from "@/lib/db";
 import { fetchContact, fetchOpportunity, isNotFound } from "@/lib/ghl/api";
 import { saveContact, saveOpportunity } from "@/lib/sync";
+import { checkSmsConfirmations } from "@/lib/jobs/confirm";
+import { forgetUnread } from "@/lib/messages/inbox";
+import { syncContactPayments } from "@/lib/payments/server";
 
 /**
  * GHL → CRM webhook. Set up in GHL as a Workflow "Webhook" action pointing at
  *   https://<crm>/api/webhooks/ghl?key=<WEBHOOK_SECRET>
  * for triggers like Contact Created/Changed, Opportunity Created/Stage Changed,
- * Appointment booked/changed.
+ * Appointment booked/changed, "Customer Replied" (so a YES to a
+ * confirmation text confirms the appointment within seconds), and "Invoice Paid"
+ * (so an estimate paid online shows as paid right away).
  *
  * The payload is treated only as a hint of WHICH record changed: the CRM
  * re-reads that record from GHL's API and stores what GHL says (or removes it
@@ -69,6 +74,15 @@ export async function POST(req: NextRequest) {
       await db.delete(schema.ghlOpportunities).where(eq(schema.ghlOpportunities.id, opportunityId));
       done.push("opportunity-removed");
     }
+  }
+  if (contactId) {
+    // A reply may be a YES to a confirmation text. This re-reads the messages from GHL; the payload isn't trusted.
+    forgetUnread();
+    const confirmed = await checkSmsConfirmations(contactId).catch(() => 0);
+    if (confirmed) done.push("appointment-confirmed");
+    // An "Invoice paid" workflow pings with the contact: check their unpaid online invoices with GHL.
+    const paid = await syncContactPayments(contactId).catch(() => 0);
+    if (paid) done.push("estimate-paid");
   }
   return NextResponse.json({ ok: true, updated: done });
 }

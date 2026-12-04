@@ -1,28 +1,24 @@
 import "server-only";
 import { and, desc, eq } from "drizzle-orm";
-import { headers } from "next/headers";
 import { getDb, schema } from "@/lib/db";
 import type { Estimate, EstimateChoice, Surface } from "@/lib/db/schema";
 import { createOpportunity, updateContact, updateOpportunity } from "@/lib/ghl/api";
-import { addContactTags, createAcceptedEstimate, createDraftPlanSchedule, ymd } from "@/lib/ghl/estimates";
+import { planTitle } from "@/lib/packages/types";
+import { addContactTags, createAcceptedEstimate, createDraftPlanSchedule, ymd, type GhlLineItem } from "@/lib/ghl/estimates";
 import { saveContact, saveOpportunity } from "@/lib/sync";
 import { addMonths, cents, describeLine, frequencyLabel, lineTotal } from "./pricing";
 import { getPlanSettings } from "./settings";
 import { currentAreas } from "@/lib/measure/areas";
+import { CYCLE_LABELS } from "@/lib/crm/plan-cycle";
+import { appOrigin } from "@/lib/jobs/confirm";
 
 /*
  * Server-only estimate helpers. Kept out of the "use server" action files on
  * purpose: everything exported from those is callable from the browser.
  */
 
-async function origin(): Promise<string> {
-  const h = await headers();
-  const host = h.get("x-forwarded-host") ?? h.get("host") ?? "localhost:3100";
-  const proto = h.get("x-forwarded-proto") ?? (host.startsWith("localhost") ? "http" : "https");
-  return `${proto}://${host}`;
-}
-
-export const customerLink = async (e: Pick<Estimate, "publicToken">) => `${await origin()}/e/${e.publicToken}`;
+// The link customers get always uses the live address (APP_URL / production domain), not whichever URL staff opened the CRM on.
+export const customerLink = async (e: Pick<Estimate, "publicToken">) => `${await appOrigin()}/e/${e.publicToken}`;
 
 /** Find the customer's open deal (or create one) and move it to the stage matching `stage`, at `value`. */
 export async function moveDealForEstimate(
@@ -71,14 +67,6 @@ const money = (n: number) => `$${n.toLocaleString("en-US", { minimumFractionDigi
 const esc = (s: string) => s.replace(/[&<>"']/g, (m) => `&#${m.charCodeAt(0)};`);
 const msg = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
-/** GHL "Plan Billing Cycle" option names for each billing interval (used only if that option exists). */
-const CYCLE_LABELS: Record<number, string[]> = {
-  1: ["Monthly"],
-  2: ["Every 2 Months", "Bi-Monthly", "Bimonthly"],
-  3: ["Quarterly", "Every 3 Months"],
-  6: ["Semi-Annual", "Semiannual", "Twice a Year", "Every 6 Months"],
-  12: ["Annual", "Yearly"],
-};
 
 /**
  * Write an accepted estimate to GHL: the accepted estimate itself, the deal
@@ -86,6 +74,27 @@ const CYCLE_LABELS: Record<number, string[]> = {
  * membership tag and a DRAFT recurring bill. Each step runs independently;
  * failures are collected, stored on the estimate for staff, and returned.
  */
+/**
+ * Today's job as GHL line items. With a package, discounts differ per service, so each
+ * line goes in at its own price; otherwise the membership discount is GHL's own % discount.
+ * Used for both the accepted GHL estimate and the invoice the customer pays online.
+ */
+export function todayItems(est: Pick<Estimate, "lines">, choice: EstimateChoice): { items: GhlLineItem[]; discountPct: number } {
+  const perLine = choice.lineDiscounts && choice.lineDiscounts.length === est.lines.length ? choice.lineDiscounts : null;
+  return {
+    items: est.lines.map((l, i) => {
+      const pct = perLine?.[i] ?? 0;
+      return {
+        name: l.name,
+        description: [describeLine(l), l.description, pct ? `${pct}% off (${money(lineTotal(l))} standard)` : ""].filter(Boolean).join(" — "),
+        amount: perLine ? cents(lineTotal(l) - cents((lineTotal(l) * pct) / 100)) : lineTotal(l),
+        qty: 1,
+      };
+    }),
+    discountPct: perLine ? 0 : choice.discountPct,
+  };
+}
+
 export async function pushAcceptedToGhl(est: Estimate, choice: EstimateChoice): Promise<string[]> {
   const db = await getDb();
   const problems: string[] = [];
@@ -98,26 +107,21 @@ export async function pushAcceptedToGhl(est: Estimate, choice: EstimateChoice): 
   const firstBilling = addMonths(today, choice.billingMonths);
 
   const planHtml = choice.joinedPlan
-    ? `<p><b>${esc(settings.planName)}</b>: ${choice.items.map((i) => `${esc(i.name)} (${frequencyLabel(i.frequency).toLowerCase()})`).join(", ")}. ` +
+    ? `<p><b>${esc(planTitle(settings.planName, est.terms))}</b>: ${choice.items.map((i) => `${esc(i.name)} (${frequencyLabel(i.frequency).toLowerCase()})`).join(", ")}. ` +
       `${money(choice.billingAmount)} billed every ${choice.billingMonths} month${choice.billingMonths > 1 ? "s" : ""}, first on ${ymd(firstBilling)}.` +
-      (est.terms.commitmentMonths ? ` Minimum term ${est.terms.commitmentMonths} months.` : "") +
       `</p>`
     : "";
 
-  // 1) Accepted estimate for today's service, with the plan discount if they joined.
+  // 1) Accepted estimate for today's service. With a package, discounts differ per service, so each
+  //    line goes in at its own price; otherwise the membership discount is GHL's own % discount.
+  const pkgHtml = choice.packageName ? `<p><b>${esc(choice.packageName)} package</b> (one-time).</p>` : "";
   if (!est.ghlEstimateId) {
     try {
       const g = await createAcceptedEstimate({
         contact,
         title: `Estimate #${est.number}`,
-        items: est.lines.map((l) => ({
-          name: l.name,
-          description: [describeLine(l), l.description].filter(Boolean).join(" — "),
-          amount: lineTotal(l),
-          qty: 1,
-        })),
-        discountPct: choice.discountPct,
-        notesHtml: `<p>Accepted online by ${esc(choice.signedName)} on ${ymd(today)}.</p>${planHtml}${est.notes ? `<p>${esc(est.notes)}</p>` : ""}`,
+        ...todayItems(est, choice),
+        notesHtml: `<p>Accepted online by ${esc(choice.signedName)} on ${ymd(today)}.</p>${pkgHtml}${planHtml}${est.notes ? `<p>${esc(est.notes)}</p>` : ""}`,
         validDays: est.validDays,
       });
       set.ghlEstimateId = g.id;
@@ -149,7 +153,7 @@ export async function pushAcceptedToGhl(est: Estimate, choice: EstimateChoice): 
       const pick = (key: string, wanted: string[]) =>
         byKey.get(key)?.options.find((o) => wanted.some((w) => o.toLowerCase() === w.toLowerCase())) ?? null;
 
-      put("contact.plan_name", `${settings.planName} — ${choice.items.map((i) => i.name).join(", ")}`.slice(0, 250));
+      put("contact.plan_name", `${planTitle(settings.planName, est.terms)} — ${choice.items.map((i) => i.name).join(", ")}`.slice(0, 250));
       put("contact.plan_status", pick("contact.plan_status", ["Active"]));
       put("contact.plan_start_date", ymd(today));
       put("contact.plan_renewal_date", ymd(addMonths(today, est.terms.commitmentMonths || 12)));
@@ -177,7 +181,7 @@ export async function pushAcceptedToGhl(est: Estimate, choice: EstimateChoice): 
       try {
         const s = await createDraftPlanSchedule({
           contact,
-          name: `${settings.planName} — ${c.name}`,
+          name: `${planTitle(settings.planName, est.terms)} — ${c.name}`,
           description: choice.items.map((i) => `${i.name}: ${frequencyLabel(i.frequency).toLowerCase()}`).join(" · "),
           amount: cents(choice.billingAmount),
           everyMonths: choice.billingMonths,
@@ -206,6 +210,10 @@ export interface MeasurePrefill {
    * known), e.g. patio = back patio 420 + pool deck 600 = 1,020 sq ft.
    */
   bySurface: Partial<Record<Surface, { sqft: number; when: string; method: string; parts: string }>>;
+  /** Addresses this customer is known at (measured properties first, then their GHL contact address). */
+  addresses: string[];
+  /** Named lengths and counts (fence 140 ft, 24 solar panels) and named "other" areas, one per item. */
+  items: { surface: Surface; label: string; qty: number; when: string }[];
   address: string | null;
 }
 
@@ -218,7 +226,7 @@ export async function measurePrefill(contactId: string): Promise<MeasurePrefill>
     .orderBy(desc(schema.measurements.createdAt))
     .limit(100);
   const bySurface: MeasurePrefill["bySurface"] = {};
-  for (const s of ["roof", "house", "driveway", "patio", "walkway", "other"] as Surface[]) {
+  for (const s of ["roof", "house", "driveway", "patio", "walkway", "windows", "other"] as Surface[]) {
     const areas = currentAreas(rows).filter((r) => r.surface === s);
     if (!areas.length) continue;
     // House washing is priced on the home's size, so prefer living area over wall area.
@@ -231,5 +239,19 @@ export async function measurePrefill(contactId: string): Promise<MeasurePrefill>
       parts: areas.length > 1 ? areas.map((r) => `${r.label?.trim() || "unnamed"} ${size(r).toLocaleString("en-US")}`).join(" + ") : "",
     };
   }
-  return { bySurface, address: rows.find((r) => r.address)?.address ?? null };
+  const items = currentAreas(rows)
+    .filter((r) => (r.surface === "length" || r.surface === "count" || r.surface === "other") && r.label?.trim())
+    .map((r) => ({ surface: r.surface, label: r.label!.trim(), qty: r.sqft, when: r.createdAt.toISOString() }));
+  const [c] = await db
+    .select({ address1: schema.ghlContacts.address1, city: schema.ghlContacts.city, state: schema.ghlContacts.state, zip: schema.ghlContacts.postalCode })
+    .from(schema.ghlContacts)
+    .where(eq(schema.ghlContacts.id, contactId));
+  const contactAddr = c?.address1 ? [c.address1, c.city, [c.state, c.zip].filter(Boolean).join(" ")].filter(Boolean).join(", ") : null;
+  // One entry per place: "4950 SW 72nd Ave, Miami…" and "4950 sw 72nd ave" are the same house.
+  const key = (a: string) => a.toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 14);
+  const addresses: string[] = [];
+  for (const a of [...rows.map((r) => r.address), contactAddr]) {
+    if (a?.trim() && !addresses.some((x) => key(x) === key(a))) addresses.push(a.trim());
+  }
+  return { bySurface, items, addresses, address: rows.find((r) => r.address)?.address ?? contactAddr };
 }

@@ -1,0 +1,1 @@
+ALTER TABLE "estimates" ADD COLUMN "package_offers" jsonb DEFAULT '[]'::jsonb NOT NULL;

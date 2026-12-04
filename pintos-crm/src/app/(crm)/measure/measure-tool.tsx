@@ -4,9 +4,11 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState, useTransition } from "react";
+import { Check, Minus, Plus } from "lucide-react";
 import type { LatLng, Surface } from "@/lib/db/schema";
 import { getContactProperties, saveMeasurement, type PropertyOption } from "@/lib/measure/actions";
-import { computeMeasurement, pitchFactor, pitchFromDegrees, PITCHES, SURFACE_LABEL, type HouseMethod } from "@/lib/measure/calc";
+import { computeMeasurement, fmtQty, isCounted, isLength, needsName, pitchFactor, pitchFromDegrees, PITCHES, SURFACE_LABEL, type HouseMethod } from "@/lib/measure/calc";
+import { AddressAutocomplete, type PickedAddress } from "@/components/address-autocomplete";
 import { Notice } from "@/components/ui";
 import { CustomerPicker } from "@/components/customer-picker";
 import { loadGoogleMaps } from "./load-maps";
@@ -20,6 +22,9 @@ const SURFACE_COLOR: Record<Surface, string> = {
   driveway: "#2E9BD6",
   patio: "#1F8A5B",
   walkway: "#B7791F",
+  windows: "#0EA5E9",
+  length: "#E11D48",
+  count: "#14B8A6",
   other: "#94A3B8",
 };
 const AREA_EXAMPLE: Record<Surface, string> = {
@@ -28,7 +33,20 @@ const AREA_EXAMPLE: Record<Surface, string> = {
   driveway: "e.g. Front driveway",
   patio: "e.g. Back patio, Pool deck",
   walkway: "e.g. Front walkway, Sidewalk",
-  other: "e.g. Fence, Screen enclosure",
+  windows: "",
+  length: "e.g. Fence, Gutters, Sea wall, Curb",
+  count: "e.g. Solar panels, Screens, Light posts",
+  other: "e.g. Screen enclosure, Dumpster pad",
+};
+
+/** The walkthrough Nick does on every new property, in order. Every step can be skipped. */
+const CHECKLIST: Surface[] = ["roof", "driveway", "walkway", "patio", "windows"];
+const STEP: Record<string, { short: string; ask: string; noun: string; how: string }> = {
+  roof: { short: "Roof", ask: "Does this job include the roof?", noun: "roof", how: "Tap each corner of the roof on the map, then close the shape, or use Google Solar in the measuring panel. Then save it." },
+  driveway: { short: "Driveway", ask: "Is there a driveway to clean?", noun: "driveway", how: "Tap each corner of the driveway on the map, close the shape, then save it." },
+  walkway: { short: "Walkway", ask: "Any walkways or sidewalks?", noun: "walkway", how: "Tap each corner of the walkway on the map, close the shape, then save it." },
+  patio: { short: "Patio", ask: "A patio or pool deck?", noun: "patio", how: "Tap each corner of the patio or pool deck on the map, close the shape, then save it." },
+  windows: { short: "Windows", ask: "How many windows?", noun: "windows", how: "Count the windows and tap + for each one." },
 };
 const ORANGE = "#F26F1F";
 const SKY = "#2E9BD6";
@@ -72,9 +90,21 @@ const field =
   "w-full rounded-lg border border-[#2A4A6C] bg-white px-2.5 py-2 text-[13px] font-bold text-ink focus:outline-none focus:ring-2 focus:ring-sky";
 const darkLabel = "mb-1 block text-[11px] font-extrabold tracking-[0.6px] text-[#8FA9C2] uppercase";
 const toolBtn =
-  "min-h-11 cursor-pointer rounded-lg border border-[#C9D6E4] bg-white px-[13px] py-2 text-[12.5px] font-bold text-ink hover:bg-hover md:min-h-0 disabled:cursor-not-allowed disabled:opacity-50";
+  "min-h-11 cursor-pointer rounded-lg border border-[#C9D6E4] bg-white px-[13px] py-2 text-[12.5px] font-bold text-ink hover:bg-hover pointer-fine:min-h-0 disabled:cursor-not-allowed disabled:opacity-50";
 
-export function MeasureTool({ mapsKey, initialCustomer }: { mapsKey: string; initialCustomer: Customer | null }) {
+export function MeasureTool({
+  mapsKey,
+  initialCustomer,
+  measured = {},
+  walkthrough = false,
+}: {
+  mapsKey: string;
+  initialCustomer: Customer | null;
+  /** What's already on file for this customer: current total per surface. */
+  measured?: Partial<Record<Surface, number>>;
+  /** Arrived from "New job": lead with the checklist. */
+  walkthrough?: boolean;
+}) {
   const router = useRouter();
 
   /* ---------------- customer & property ---------------- */
@@ -116,9 +146,17 @@ export function MeasureTool({ mapsKey, initialCustomer }: { mapsKey: string; ini
   // No default: Nick picks what he's measuring (driveway, back patio, roof…) each time.
   const [surface, setSurface] = useState<Surface | null>(null);
   const [areaLabel, setAreaLabel] = useState("");
+  const [windowCount, setWindowCount] = useState(0);
+  // Walkthrough: one question at a time, starting at the first thing not yet on file.
+  const [step, setStep] = useState(() => {
+    const i = CHECKLIST.findIndex((x) => !measured[x]);
+    return i === -1 ? CHECKLIST.length : i;
+  });
+  const [skipped, setSkipped] = useState<Surface[]>([]);
+  const [justSaved, setJustSaved] = useState<Surface | null>(null);
   // Areas saved during this visit stay on the map so he can measure the next one.
   const [sessionAreas, setSessionAreas] = useState<{ surface: Surface; label: string; sqft: number; points: LatLng[] }[]>([]);
-  const savedShapes = useRef<google.maps.Polygon[]>([]);
+  const savedShapes = useRef<(google.maps.Polygon | google.maps.Polyline)[]>([]);
   const [pitch, setPitch] = useState(6);
   const [stories, setStories] = useState(1);
   const [houseMethod, setHouseMethod] = useState<HouseMethod>("siding");
@@ -130,6 +168,10 @@ export function MeasureTool({ mapsKey, initialCustomer }: { mapsKey: string; ini
   // Keep latest values reachable from Google's event listeners.
   const closedRef = useRef(closed);
   closedRef.current = closed;
+  // A length (fence, gutters) is an open line: it never closes into a shape.
+  const lineOnly = !!surface && isLength(surface);
+  const lineOnlyRef = useRef(lineOnly);
+  lineOnlyRef.current = lineOnly;
 
   useEffect(() => {
     if (!mapsKey) return;
@@ -188,7 +230,7 @@ export function MeasureTool({ mapsKey, initialCustomer }: { mapsKey: string; ini
     const path = s.getPath();
     if (!isClosed) {
       s.addListener("click", (e: google.maps.PolyMouseEvent) => {
-        if (e.vertex === 0 && path.getLength() >= 3) setClosed(true);
+        if (e.vertex === 0 && path.getLength() >= 3 && !lineOnlyRef.current) setClosed(true);
         else if (e.vertex == null && e.latLng) {
           const ll = e.latLng;
           setPoints((ps) => [...ps, { lat: ll.lat(), lng: ll.lng() }]);
@@ -210,6 +252,12 @@ export function MeasureTool({ mapsKey, initialCustomer }: { mapsKey: string; ini
     savedShapes.current = [];
     if (!map.current || typeof google === "undefined") return;
     for (const a of sessionAreas) {
+      if (isLength(a.surface) && a.points.length >= 2) {
+        savedShapes.current.push(
+          new google.maps.Polyline({ map: map.current, path: a.points, clickable: false, strokeColor: SURFACE_COLOR[a.surface], strokeWeight: 4 }),
+        );
+        continue;
+      }
       if (a.points.length < 3) continue;
       savedShapes.current.push(
         new google.maps.Polygon({
@@ -291,8 +339,29 @@ export function MeasureTool({ mapsKey, initialCustomer }: { mapsKey: string; ini
     [mapsKey, points],
   );
 
-  const locate = () => {
-    const q = query.trim();
+  // Fly to the property and start fresh there.
+  const goTo = (c: LatLng, a: Address) => {
+    map.current?.setCenter(c);
+    map.current?.setZoom(20);
+    setCenter(c);
+    setAddress(a);
+    setPoints([]);
+    setClosed(false);
+    setSolar(null);
+    setUseSolar(false);
+    setSolarErr("");
+    setMapErr("");
+    if (surface === "roof") void measureRoofWithSolar(c);
+  };
+
+  // A picked suggestion already has its location; typed text is looked up instead.
+  const onPick = (p: PickedAddress) => {
+    if (p.location) goTo(p.location, { formatted: p.formatted, line1: p.line1, city: p.city, state: p.state, zip: p.zip });
+    else locate(p.formatted);
+  };
+
+  const locate = (text = query) => {
+    const q = text.trim();
     if (!q || typeof google === "undefined") return;
     setBusy(true);
     setMapErr("");
@@ -307,17 +376,7 @@ export function MeasureTool({ mapsKey, initialCustomer }: { mapsKey: string; ini
         return;
       }
       const loc = res[0].geometry.location;
-      const c = { lat: loc.lat(), lng: loc.lng() };
-      map.current?.setCenter(c);
-      map.current?.setZoom(20);
-      setCenter(c);
-      setAddress(addressFrom(res[0]));
-      setPoints([]);
-      setClosed(false);
-      setSolar(null);
-      setUseSolar(false);
-      setSolarErr("");
-      if (surface === "roof") void measureRoofWithSolar(c);
+      goTo({ lat: loc.lat(), lng: loc.lng() }, addressFrom(res[0]));
     });
   };
 
@@ -337,17 +396,31 @@ export function MeasureTool({ mapsKey, initialCustomer }: { mapsKey: string; ini
     () =>
       computeMeasurement({
         surface: surface ?? "other",
-        points: closed ? points : [],
+        points: closed || lineOnly ? points : [],
         pitch,
         stories,
         houseMethod,
         solar: usingSolar && solar ? { sqft: solar.sqft, segments: solar.segments } : null,
+        count: windowCount,
       }),
-    [surface, points, closed, pitch, stories, houseMethod, usingSolar, solar],
+    [surface, points, closed, lineOnly, pitch, stories, houseMethod, usingSolar, solar, windowCount],
   );
 
+  const counting = !!surface && isCounted(surface);
   const hint = !surface && ready && mapsKey
-    ? "First pick what you're measuring"
+    ? customer && center
+      ? step < CHECKLIST.length
+        ? "Answer the question in the walkthrough"
+        : "All set: draft the estimate, or measure something else"
+      : customer
+        ? "Find the property first"
+        : "First pick what you're measuring"
+    : counting
+    ? surface === "windows" ? "Windows are counted, not drawn" : "Counted, not drawn: enter the number"
+    : lineOnly
+    ? points.length
+      ? "Keep tapping along it · drag points to adjust"
+      : "Tap the start of the fence / gutter line, then each corner along it"
     : solarBusy
     ? "Google is measuring the roof…"
     : !mapsKey
@@ -377,9 +450,10 @@ export function MeasureTool({ mapsKey, initialCustomer }: { mapsKey: string; ini
       return;
     }
     setSaved(null);
-  }, [surface, points, closed, pitch, stories, houseMethod, useSolar, customer]);
+  }, [surface, points, closed, pitch, stories, houseMethod, useSolar, customer, windowCount]);
 
-  const canSave = !!customer && !!surface && result.sqft > 0 && (closed || usingSolar);
+  const named = !surface || !needsName(surface) || !!areaLabel.trim();
+  const canSave = !!customer && !!surface && result.sqft > 0 && named && (counting || closed || usingSolar || (lineOnly && points.length >= 2));
   const save = () => {
     if (!customer) return;
     setSaved(null);
@@ -390,18 +464,21 @@ export function MeasureTool({ mapsKey, initialCustomer }: { mapsKey: string; ini
         propertyId,
         surface,
         label: areaLabel.trim(),
-        points: closed ? points : [],
+        points: closed || lineOnly ? points : [],
         pitch,
         stories,
         houseMethod,
         solar: usingSolar && solar ? { sqft: solar.sqft, segments: solar.segments } : null,
         address,
         center,
+        count: counting ? windowCount : undefined,
       });
       setSaved(r);
       if (!r.error) {
         // Keep it on the map, then get ready for the next area.
-        setSessionAreas((xs) => [...xs, { surface, label: areaLabel.trim(), sqft: result.sqft, points: closed ? points : [] }]);
+        setSessionAreas((xs) => [...xs, { surface, label: areaLabel.trim(), sqft: result.sqft, points: (closed || lineOnly) && !counting ? points : [] }]);
+        if (CHECKLIST.includes(surface)) setJustSaved(surface);
+        setWindowCount(0);
         keepMessage.current = true;
         setPoints([]);
         setClosed(false);
@@ -423,8 +500,227 @@ export function MeasureTool({ mapsKey, initialCustomer }: { mapsKey: string; ini
     setUseSolar(false);
   };
 
+  /* ---------------- checklist ---------------- */
+  // On file (refreshed from the server after each save) first; this visit's saves until then.
+  const valueFor = (s: Surface): number => {
+    if (measured[s]) return measured[s]!;
+    const mine = sessionAreas.filter((a) => a.surface === s);
+    if (!mine.length) return 0;
+    return isCounted(s) ? mine[mine.length - 1].sqft : mine.reduce((n, a) => n + a.sqft, 0);
+  };
+  const chooseSurface = (s: Surface) => {
+    setSurface(s);
+    if (s === "windows" && !windowCount && measured[s]) setWindowCount(measured[s]!);
+    if (s === "count") setWindowCount(0);
+    if (isLength(s)) setClosed(false);
+    // Phones and portrait tablets: bring the map into view to draw (windows are counted in the step itself).
+    if (!isCounted(s) && typeof window !== "undefined" && !window.matchMedia("(min-width: 1024px)").matches) {
+      setTimeout(() => document.getElementById("measure-map")?.scrollIntoView({ behavior: "smooth", block: "start" }), 50);
+    }
+  };
+
+  /* ---------------- walkthrough ---------------- */
+  const found = !!center;
+  const current = CHECKLIST[step] as Surface | undefined;
+  const goStep = (i: number) => {
+    setJustSaved(null);
+    setSurface(null);
+    resetShape();
+    setStep(Math.max(0, Math.min(CHECKLIST.length, i)));
+  };
+  const startStep = (x: Surface) => {
+    setJustSaved(null);
+    resetShape();
+    chooseSurface(x);
+  };
+  const skip = (x: Surface) => {
+    setSkipped((xs) => (xs.includes(x) ? xs : [...xs, x]));
+    goStep(step + 1);
+  };
+  // The windows step is answered right in the step: get the counter ready.
+  useEffect(() => {
+    if (current === "windows" && found && justSaved !== "windows") {
+      setSurface("windows");
+      setWindowCount((c) => c || measured.windows || 0);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [current, found]);
+
+  const wizBtn = "flex min-h-12 w-full cursor-pointer items-center justify-center rounded-xl px-4 text-[14.5px] font-extrabold";
+  const wizPrimary = `${wizBtn} bg-gradient-to-b from-brand-hi to-brand text-white shadow-[var(--shadow-brand)] hover:brightness-105 disabled:cursor-not-allowed disabled:opacity-50`;
+  const wizSecondary = `${wizBtn} border border-line-field bg-surface text-ink-2 hover:bg-hover`;
+
+  const renderWalkthrough = (where: "top" | "side") => {
+    if (!customer) return null;
+    const v = current ? valueFor(current) : 0;
+    const nextName = current ? (STEP[CHECKLIST[step + 1]]?.short ?? "Review") : "";
+    return (
+      <div className="rounded-2xl border border-line bg-surface p-4 shadow-[var(--shadow-card)]" data-testid={`walkthrough-${where}`}>
+        <ol className="mb-3.5 flex gap-1.5" aria-label="Walkthrough steps">
+          {CHECKLIST.map((x, i) => {
+            const xv = valueFor(x);
+            const sk = skipped.includes(x) && !xv;
+            return (
+              <li key={x} className="min-w-0 flex-1">
+                <button
+                  type="button"
+                  disabled={!found}
+                  onClick={() => goStep(i)}
+                  aria-current={i === step ? "step" : undefined}
+                  aria-label={`${STEP[x].short}: ${xv ? fmtQty(x, xv) : sk ? "skipped" : "not done"}`}
+                  className="block w-full cursor-pointer text-left disabled:cursor-default"
+                >
+                  <span className={`block h-1.5 rounded-full ${xv ? "bg-good" : i === step && found ? "bg-brand" : sk ? "bg-subtle" : "bg-line"}`} />
+                  <span className={`mt-1 block truncate text-[10.5px] font-extrabold ${i === step && found ? "text-ink" : "text-faint"}`}>
+                    {xv ? "✓ " : ""}
+                    {STEP[x].short}
+                  </span>
+                </button>
+              </li>
+            );
+          })}
+        </ol>
+
+        {!found ? (
+          <>
+            <div className="text-[11px] font-extrabold tracking-[1px] text-muted uppercase">{walkthrough ? "New job · start here" : "Start here"}</div>
+            <div className="mt-0.5 font-display text-[22px] leading-tight font-extrabold text-ink">Find the property</div>
+            <p className="mt-1 text-[13px] font-semibold text-muted">
+              Type the address in the box {where === "top" ? "above" : "over the map"} and pick it from the list. Then we&apos;ll go through the roof, driveway,
+              walkway, patio and windows one at a time. Skip anything the house doesn&apos;t have.
+            </p>
+          </>
+        ) : current ? (
+          <>
+            <div className="text-[11px] font-extrabold tracking-[1px] text-muted uppercase">
+              Step {step + 1} of {CHECKLIST.length}
+            </div>
+            <div className="mt-0.5 font-display text-[22px] leading-tight font-extrabold text-ink">{STEP[current].ask}</div>
+            {v > 0 && justSaved !== current && (
+              <div className="mt-1.5 inline-flex rounded-full bg-good-tint px-2.5 py-1 text-[12px] font-extrabold text-good">On file: {fmtQty(current, v)}</div>
+            )}
+
+            {justSaved === current ? (
+              <>
+                <div role="status" className="mt-2.5 rounded-xl bg-good-tint px-3 py-2.5 text-[13.5px] font-extrabold text-good">
+                  ✓ Saved: {fmtQty(current, v)} on {customer.name}&apos;s profile.
+                </div>
+                <div className="mt-3 grid gap-2">
+                  <button type="button" className={wizPrimary} onClick={() => goStep(step + 1)}>
+                    Next: {nextName} →
+                  </button>
+                  {!isCounted(current) && (
+                    <button type="button" className={wizSecondary} onClick={() => startStep(current)}>
+                      Add another {STEP[current].noun}
+                    </button>
+                  )}
+                </div>
+              </>
+            ) : isCounted(current) ? (
+              <>
+                <p className="mt-1 text-[13px] font-semibold text-muted">{STEP[current].how}</p>
+                <div className="mt-3 flex items-center gap-2">
+                  <button
+                    type="button"
+                    aria-label={surface === "windows" ? "One fewer window" : "One fewer"}
+                    onClick={() => setWindowCount((c) => Math.max(0, c - 1))}
+                    className="flex size-14 shrink-0 cursor-pointer items-center justify-center rounded-xl border border-line-field bg-surface text-ink hover:bg-hover"
+                  >
+                    <Minus size={22} aria-hidden />
+                  </button>
+                  <input
+                    type="number"
+                    inputMode="numeric"
+                    min={0}
+                    max={2000}
+                    value={windowCount || ""}
+                    placeholder="0"
+                    aria-label={surface === "windows" ? "Number of windows" : "How many"}
+                    onChange={(e) => setWindowCount(Math.max(0, Math.min(2000, Math.floor(Number(e.target.value) || 0))))}
+                    className="h-14 w-full min-w-0 rounded-xl border border-line-field bg-surface text-center font-display !text-[28px] font-extrabold text-ink focus:border-sky focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    aria-label={surface === "windows" ? "One more window" : "One more"}
+                    onClick={() => setWindowCount((c) => Math.min(2000, c + 1))}
+                    className="flex size-14 shrink-0 cursor-pointer items-center justify-center rounded-xl bg-navy text-white hover:bg-blue"
+                  >
+                    <Plus size={22} aria-hidden />
+                  </button>
+                </div>
+                <div className="mt-3 grid gap-2">
+                  <button type="button" className={wizPrimary} disabled={!windowCount || saving} onClick={save}>
+                    {saving ? "Saving…" : windowCount ? `Save ${fmtQty("windows", windowCount)}` : "Tap + to count"}
+                  </button>
+                  <button type="button" className={wizSecondary} onClick={() => skip(current)}>
+                    No windows to clean, skip
+                  </button>
+                </div>
+                {saved?.error && <div className="mt-2.5"><Notice tone="error">{saved.error}</Notice></div>}
+              </>
+            ) : surface === current ? (
+              <>
+                <p className="mt-1 text-[13px] font-semibold text-muted">{STEP[current].how}</p>
+                <div className="mt-2 rounded-xl bg-brand-tint px-3 py-2.5 text-[12.5px] font-bold text-brand-deep">
+                  {closed || usingSolar
+                    ? `${result.sqft.toLocaleString("en-US")} sq ft. Press Save in the measuring panel.`
+                    : points.length
+                      ? `${points.length} corner${points.length > 1 ? "s" : ""} so far. Tap the first corner to close the shape.`
+                      : "Measuring now: tap the first corner on the map."}
+                </div>
+                <button type="button" className={`${wizSecondary} mt-2`} onClick={() => skip(current)}>
+                  Skip the {STEP[current].noun}
+                </button>
+              </>
+            ) : (
+              <div className="mt-3 grid gap-2">
+                <button type="button" className={wizPrimary} onClick={() => startStep(current)}>
+                  {v ? `Measure the ${STEP[current].noun} again` : `Yes, measure the ${STEP[current].noun}`}
+                </button>
+                <button type="button" className={wizSecondary} onClick={() => (v ? goStep(step + 1) : skip(current))}>
+                  {v ? `Keep it, next: ${nextName} →` : "No, skip it"}
+                </button>
+              </div>
+            )}
+
+            {step > 0 && (
+              <button type="button" onClick={() => goStep(step - 1)} className="mt-3 text-[12.5px] font-extrabold text-blue hover:text-brand">
+                ← Back
+              </button>
+            )}
+          </>
+        ) : (
+          <>
+            <div className="text-[11px] font-extrabold tracking-[1px] text-muted uppercase">Walkthrough done</div>
+            <div className="mt-0.5 font-display text-[22px] leading-tight font-extrabold text-ink">Here&apos;s the property</div>
+            <ul className="mt-2 divide-y divide-line-soft">
+              {CHECKLIST.map((x, i) => {
+                const xv = valueFor(x);
+                return (
+                  <li key={x} className="flex items-center justify-between gap-2 py-2">
+                    <span className="text-[13.5px] font-extrabold text-ink">{SURFACE_LABEL[x]}</span>
+                    <span className="flex items-center gap-2">
+                      <span className={`text-[13px] font-extrabold ${xv ? "text-good" : "text-faint"}`}>{xv ? fmtQty(x, xv) : skipped.includes(x) ? "Skipped" : "Not measured"}</span>
+                      <button type="button" onClick={() => goStep(i)} className="text-[12px] font-extrabold text-blue hover:text-brand">
+                        {xv ? "Redo" : "Measure"}
+                      </button>
+                    </span>
+                  </li>
+                );
+              })}
+            </ul>
+            <Link href={`/estimates/new?contact=${customer.id}&from=measure`} className={`${wizPrimary} mt-3`}>
+              Draft the estimate →
+            </Link>
+            <p className="mt-2 text-[12px] font-semibold text-muted">Need the house walls or another area too? Pick it in the measuring panel.</p>
+          </>
+        )}
+      </div>
+    );
+  };
+
   return (
-    <div className="grid items-start gap-3.5 xl:grid-cols-[1fr_320px]">
+    <div className="grid items-start gap-3.5 lg:grid-cols-[minmax(0,1fr)_300px] xl:grid-cols-[minmax(0,1fr)_340px]">
       {/* ---- map card ---- */}
       <div className="rounded-2xl border border-line bg-surface p-4 shadow-[var(--shadow-card)]">
         <form
@@ -434,43 +730,53 @@ export function MeasureTool({ mapsKey, initialCustomer }: { mapsKey: string; ini
             locate();
           }}
         >
-          <input
+          <AddressAutocomplete
+            mapsKey={mapsKey}
             value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            aria-label="Property address"
-            placeholder="Property address — e.g. 7420 SW 62nd Ct, Pinecrest, FL"
-            className="min-h-11 min-w-0 flex-1 rounded-lg border border-[#C9D6E4] px-3 py-2 text-[13px] font-semibold md:min-h-0"
+            onChange={setQuery}
+            onSelect={onPick}
+            onEnter={(t) => locate(t)}
+            placeholder="Property address, e.g. 7420 SW 62nd Ct"
           />
           <button
             type="submit"
             disabled={!ready || busy}
-            className="min-h-11 cursor-pointer rounded-lg bg-blue px-4 py-2 text-[13px] md:min-h-0 font-extrabold whitespace-nowrap text-white hover:bg-sky disabled:opacity-60"
+            className="min-h-11 cursor-pointer self-start rounded-[10px] bg-blue px-4 py-2 text-[13px] font-extrabold whitespace-nowrap text-white hover:bg-sky disabled:opacity-60"
           >
-            {busy ? "Finding…" : "Find"}
+            {busy ? "Finding…" : "Go"}
           </button>
         </form>
 
-        {/* Phones: the surface picker sits above the map so it's chosen before drawing, without scrolling. */}
-        <div role="group" aria-label="What are you measuring?" className="mb-3 grid grid-cols-2 gap-1.5 min-[380px]:grid-cols-3 xl:hidden">
-          {(Object.keys(SURFACE_LABEL) as Surface[]).map((s) => (
-            <button
-              key={s}
-              type="button"
-              aria-pressed={surface === s}
-              onClick={() => setSurface(s)}
-              className={`flex min-h-10 min-w-0 cursor-pointer items-center gap-1.5 rounded-full border px-3 text-[13px] font-extrabold ${
-                surface === s ? "border-ink bg-ink text-white" : "border-line-field bg-surface text-ink-2"
-              }`}
-            >
-              <span className="size-2.5 shrink-0 rounded-full" style={{ background: SURFACE_COLOR[s] }} aria-hidden />
-              {SURFACE_LABEL[s]}
-            </button>
-          ))}
+        {/* Phones and upright tablets: the walkthrough sits above the map, where Nick is looking. */}
+        {customer && <div className="mb-3 lg:hidden">{renderWalkthrough("top")}</div>}
+        <div role="group" aria-label="What are you measuring?" className={`mb-3 grid grid-cols-2 gap-1.5 min-[380px]:grid-cols-3 sm:grid-cols-4 lg:hidden ${customer ? "hidden" : ""}`}>
+          {[...CHECKLIST, ...(Object.keys(SURFACE_LABEL) as Surface[]).filter((x) => !CHECKLIST.includes(x))].map((s) => {
+            const v = customer ? valueFor(s) : 0;
+            return (
+              <button
+                key={s}
+                type="button"
+                aria-pressed={surface === s}
+                onClick={() => chooseSurface(s)}
+                className={`flex min-h-11 min-w-0 cursor-pointer items-center gap-1.5 rounded-full border px-3 text-[13px] font-extrabold ${
+                  surface === s ? "border-ink bg-ink text-white" : v ? "border-good/40 bg-good-tint text-ink" : "border-line-field bg-surface text-ink-2"
+                }`}
+              >
+                {v ? (
+                  <Check size={14} strokeWidth={3} className="shrink-0 text-good" aria-hidden />
+                ) : (
+                  <span className="size-2.5 shrink-0 rounded-full" style={{ background: SURFACE_COLOR[s] }} aria-hidden />
+                )}
+                <span className="truncate">{SURFACE_LABEL[s]}</span>
+                {v ? <span className="sr-only">, done: {fmtQty(s, v)}</span> : null}
+              </button>
+            );
+          })}
         </div>
 
-        <div className="relative h-[55svh] min-h-[320px] overflow-hidden rounded-[10px] bg-[#0F2740] md:h-[520px]">
+        <div id="measure-map" className="relative h-[55svh] min-h-[320px] scroll-mt-3 overflow-hidden rounded-[10px] bg-[#0F2740] md:h-[560px] lg:h-[calc(100dvh-230px)] lg:min-h-[460px]">
           <div ref={mapEl} className="absolute inset-0" data-testid="map" />
-          <div className="pointer-events-none absolute top-[62px] left-1/2 z-[1] max-w-[92%] md:top-2.5 -translate-x-1/2 truncate rounded-[7px] bg-navy/85 px-2.5 py-[5px] text-[11px] font-bold text-[#CDDDEE]">
+          <div className="pointer-events-none absolute top-[62px] left-1/2 z-[1] max-w-[92%] -translate-x-1/2 truncate md:top-3 md:right-16 md:left-auto md:max-w-[55%] md:translate-x-0 rounded-[7px] bg-navy/85 px-2.5 py-[5px] text-[11px] font-bold text-[#CDDDEE]">
             {hint}
           </div>
           {mapErr && (
@@ -499,9 +805,10 @@ export function MeasureTool({ mapsKey, initialCustomer }: { mapsKey: string; ini
           </button>
           <button
             type="button"
+            hidden={lineOnly}
             disabled={points.length < 3 || closed}
             onClick={() => setClosed(true)}
-            className="min-h-11 cursor-pointer rounded-lg bg-ink px-[13px] py-2 text-[12.5px] font-bold text-white md:min-h-0 hover:bg-blue disabled:cursor-not-allowed disabled:opacity-40"
+            className="min-h-11 cursor-pointer rounded-lg bg-ink px-[13px] py-2 text-[12.5px] font-bold text-white pointer-fine:min-h-0 hover:bg-blue disabled:cursor-not-allowed disabled:opacity-40"
           >
             Close shape
           </button>
@@ -509,12 +816,12 @@ export function MeasureTool({ mapsKey, initialCustomer }: { mapsKey: string; ini
             {points.length ? `${points.length} point${points.length > 1 ? "s" : ""}${closed ? " · closed" : ""}` : ""}
           </span>
           <span className="ml-auto text-[11.5px] font-semibold text-[#8AA0B8] max-sm:hidden">Live satellite · geodesic area</span>
-          {closed && (
+          {(closed || (lineOnly && points.length >= 2)) && (
             <a
               href="#measure-result"
-              className="flex min-h-11 w-full items-center justify-center rounded-lg bg-gradient-to-b from-brand-hi to-brand text-[14px] font-extrabold text-white shadow-[var(--shadow-brand)] xl:hidden"
+              className="flex min-h-11 w-full items-center justify-center rounded-lg bg-gradient-to-b from-brand-hi to-brand text-[14px] font-extrabold text-white shadow-[var(--shadow-brand)] lg:hidden"
             >
-              {result.sqft > 0 ? `${result.sqft.toLocaleString("en-US")} sq ft · review & save ↓` : "Review & save ↓"}
+              {result.sqft > 0 && surface ? `${fmtQty(surface, result.sqft)} · review & save ↓` : "Review & save ↓"}
             </a>
           )}
         </div>
@@ -524,17 +831,24 @@ export function MeasureTool({ mapsKey, initialCustomer }: { mapsKey: string; ini
       <div className="flex flex-col gap-3.5">
         <CustomerPicker customer={customer} onChange={setCustomer} />
 
-        <div id="measure-result" className="scroll-mt-3 rounded-2xl bg-gradient-to-br from-navy to-[#16406B] p-[18px] shadow-[0_10px_28px_rgba(10,27,46,0.22)]">
-          <div className="text-[11px] font-extrabold tracking-[1px] text-[#8FA9C2]">MEASURED AREA</div>
+        {customer && <div className="hidden lg:block">{renderWalkthrough("side")}</div>}
+
+        <div
+          id="measure-result"
+          // The walkthrough asks the questions; this panel appears for the measuring itself (and stays for any save message).
+          hidden={!!customer && ((surface === "windows" && !saved?.error) || (!surface && step < CHECKLIST.length && !saved))}
+          className="scroll-mt-3 rounded-2xl bg-gradient-to-br from-navy to-[#16406B] p-[18px] shadow-[0_10px_28px_rgba(10,27,46,0.22)]">
+          <div className="text-[11px] font-extrabold tracking-[1px] text-[#8FA9C2]">{surface === "windows" ? "WINDOW COUNT" : counting ? "COUNT" : lineOnly ? "MEASURED LENGTH" : "MEASURED AREA"}</div>
           <div className="my-1 font-display text-[32px] font-extrabold text-[#F9A03F]" data-testid="measured-area">
-            {result.sqft > 0 ? `${result.sqft.toLocaleString("en-US")} sq ft` : "—"}
+            {result.sqft > 0 && surface ? fmtQty(surface, result.sqft) : "—"}
           </div>
           {result.method && (
             <div className="mb-3 rounded-lg bg-white/[0.06] px-2.5 py-[7px] text-[11.5px] leading-snug font-bold text-[#CDDDEE]">{result.method}</div>
           )}
 
-          <fieldset className="mb-2.5">
-            <legend className={darkLabel}>What are you measuring?</legend>
+          {/* During the walkthrough the steps choose; afterwards this is how to add the house or another area. */}
+          <fieldset className="mb-2.5" hidden={!!customer && step < CHECKLIST.length}>
+            <legend className={darkLabel}>{customer ? "Measure something else" : "What are you measuring?"}</legend>
             <div className="grid grid-cols-2 gap-1.5">
               {(Object.keys(SURFACE_LABEL) as Surface[]).map((s) => (
                 <button
@@ -542,7 +856,7 @@ export function MeasureTool({ mapsKey, initialCustomer }: { mapsKey: string; ini
                   type="button"
                   aria-pressed={surface === s}
                   onClick={() => setSurface(s)}
-                  className={`flex min-h-10 cursor-pointer items-center gap-1.5 rounded-lg border px-2 py-1.5 text-left text-[12px] md:min-h-0 font-extrabold ${
+                  className={`flex min-h-10 cursor-pointer items-center gap-1.5 rounded-lg border px-2 py-1.5 text-left text-[12px] pointer-fine:min-h-0 font-extrabold ${
                     surface === s ? "border-[#F9A03F] bg-white text-ink" : "border-[#2A4A6C] text-[#CDDDEE] hover:bg-white/5"
                   }`}
                 >
@@ -552,9 +866,43 @@ export function MeasureTool({ mapsKey, initialCustomer }: { mapsKey: string; ini
               ))}
             </div>
           </fieldset>
-          {surface && (
+          {counting && (
+            <div className="mb-2.5">
+              <span className={darkLabel}>{surface === "windows" ? "How many windows?" : "How many?"}</span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  aria-label={surface === "windows" ? "One fewer window" : "One fewer"}
+                  onClick={() => setWindowCount((c) => Math.max(0, c - 1))}
+                  className="flex size-12 shrink-0 cursor-pointer items-center justify-center rounded-xl border border-[#2A4A6C] text-white hover:bg-white/5"
+                >
+                  <Minus size={20} aria-hidden />
+                </button>
+                <input
+                  type="number"
+                  inputMode="numeric"
+                  min={0}
+                  max={2000}
+                  value={windowCount || ""}
+                  placeholder="0"
+                  aria-label={surface === "windows" ? "Number of windows" : "How many"}
+                  onChange={(e) => setWindowCount(Math.max(0, Math.min(2000, Math.floor(Number(e.target.value) || 0))))}
+                  className="h-12 w-full min-w-0 rounded-xl border border-[#2A4A6C] bg-white text-center font-display text-[24px] font-extrabold text-ink focus:outline-none focus:ring-2 focus:ring-sky"
+                />
+                <button
+                  type="button"
+                  aria-label={surface === "windows" ? "One more window" : "One more"}
+                  onClick={() => setWindowCount((c) => Math.min(2000, c + 1))}
+                  className="flex size-12 shrink-0 cursor-pointer items-center justify-center rounded-xl bg-white text-ink hover:bg-[#EAF4FB]"
+                >
+                  <Plus size={20} aria-hidden />
+                </button>
+              </div>
+            </div>
+          )}
+          {surface && surface !== "windows" && (
             <label className="mb-2.5 block">
-              <span className={darkLabel}>Name this area (optional)</span>
+              <span className={darkLabel}>{needsName(surface) ? "What is it?" : "Name this area (optional)"}</span>
               <input
                 value={areaLabel}
                 onChange={(e) => setAreaLabel(e.target.value)}
@@ -636,20 +984,12 @@ export function MeasureTool({ mapsKey, initialCustomer }: { mapsKey: string; ini
                     <span className="size-2 rounded-full" style={{ background: SURFACE_COLOR[a.surface] }} aria-hidden />
                     {a.label || SURFACE_LABEL[a.surface]}
                   </span>
-                  <span className="text-white">{a.sqft.toLocaleString("en-US")} sq ft</span>
+                  <span className="text-white">{fmtQty(a.surface, a.sqft)}</span>
                 </div>
               ))}
             </div>
           )}
 
-          {customer && sessionAreas.length > 0 && (
-            <Link
-              href={`/estimates/new?contact=${customer.id}&from=measure`}
-              className="mb-2.5 flex w-full items-center justify-center rounded-lg border border-[#F9A03F] py-2 text-[12.5px] font-extrabold text-[#F9C08A] hover:bg-white/5"
-            >
-              Start estimate from {sessionAreas.length > 1 ? `these ${sessionAreas.length} areas` : "this area"} →
-            </Link>
-          )}
 
           {customer && props && (
             <label className="mb-2.5 block">
@@ -680,7 +1020,11 @@ export function MeasureTool({ mapsKey, initialCustomer }: { mapsKey: string; ini
                 ? "Pick a customer to save"
                 : !surface
                   ? "Pick what you're measuring"
-                  : `Save ${areaLabel.trim() || SURFACE_LABEL[surface].toLowerCase()} to ${customer.name}`}
+                  : !named
+                    ? "Name what you measured"
+                    : counting
+                    ? `Save ${fmtQty(surface, windowCount)}${surface === "count" ? ` ${areaLabel.trim().toLowerCase()}` : ""} to ${customer.name}`
+                    : `Save ${areaLabel.trim() || SURFACE_LABEL[surface].toLowerCase()} to ${customer.name}`}
           </button>
           {saved?.error && <div className="mt-2.5"><Notice tone="error">{saved.error}</Notice></div>}
           {saved?.ok && <div className="mt-2.5"><Notice tone="ok">{saved.ok}</Notice></div>}

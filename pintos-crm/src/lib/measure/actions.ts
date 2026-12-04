@@ -21,7 +21,7 @@ import {
 } from "@/lib/ghl/properties";
 import { saveContact } from "@/lib/sync";
 import { fmtDate, TZ } from "@/lib/format";
-import { computeMeasurement, SURFACE_LABEL } from "./calc";
+import { computeMeasurement, fmtQty, isCounted, isLength, needsName, SURFACE_LABEL } from "./calc";
 import { areaTitle, currentAreas } from "./areas";
 
 const errText = (e: unknown) =>
@@ -87,7 +87,7 @@ const inputSchema = z.object({
   contactId: z.string().min(5),
   /** Existing GHL property id, or "new". */
   propertyId: z.string().min(1),
-  surface: z.enum(["roof", "house", "driveway", "patio", "walkway", "other"]),
+  surface: z.enum(["roof", "house", "driveway", "patio", "walkway", "windows", "length", "count", "other"]),
   /** Name of this area on site ("Back patio", "Pool deck"); optional. */
   label: z.string().trim().max(60).optional().default(""),
   points: z.array(point).max(300),
@@ -103,6 +103,8 @@ const inputSchema = z.object({
     zip: z.string().max(20),
   }),
   center: point.nullable(),
+  /** Windows: the count taken on site. */
+  count: z.number().int().min(0).max(2000).optional(),
 });
 
 export type SaveMeasurementInput = z.infer<typeof inputSchema>;
@@ -121,7 +123,7 @@ const todayEastern = () => new Intl.DateTimeFormat("en-CA", { timeZone: TZ }).fo
 function notesFor(rows: Measurement[]): string {
   return currentAreas(rows)
     .map((r) => {
-      return `${areaTitle(r)}: ${r.sqft.toLocaleString("en-US")} sq ft — ${r.method} (${fmtDate(r.createdAt)} · ${r.staffName})`;
+      return `${areaTitle(r)}: ${fmtQty(r.surface, r.sqft)} — ${r.method} (${fmtDate(r.createdAt)} · ${r.staffName})`;
     })
     .join("\n");
 }
@@ -133,9 +135,18 @@ export async function saveMeasurement(raw: SaveMeasurementInput): Promise<SaveMe
   const input = parsed.data;
 
   // Recompute on the server from the outline; never trust numbers from the browser.
+  if (needsName(input.surface) && !input.label) return { error: "Name what you measured (e.g. Fence, Gutters, Solar panels)." };
   const result = computeMeasurement(input);
   if (result.sqft <= 0) {
-    return { error: input.surface === "roof" ? "Close the outline (or use Google Solar) first." : "Close the outline first." };
+    return {
+      error: isCounted(input.surface)
+        ? input.surface === "windows" ? "Enter how many windows there are." : "Enter how many there are."
+        : isLength(input.surface)
+          ? "Tap at least two points along it on the map."
+        : input.surface === "roof"
+          ? "Close the outline (or use Google Solar) first."
+          : "Close the outline first.",
+    };
   }
 
   const db = await getDb();
@@ -167,7 +178,9 @@ export async function saveMeasurement(raw: SaveMeasurementInput): Promise<SaveMe
     })
     .returning();
 
-  const label = `${input.label || SURFACE_LABEL[input.surface]} ${result.sqft.toLocaleString("en-US")} sq ft`;
+  const label = isCounted(input.surface)
+    ? fmtQty(input.surface, result.sqft)
+    : `${input.label || SURFACE_LABEL[input.surface]} ${fmtQty(input.surface, result.sqft)}`;
   const fail = async (msg: string, propertyId?: string) => {
     await db.update(schema.measurements).set({ ghlError: msg, propertyRecordId: propertyId ?? row.propertyRecordId }).where(eq(schema.measurements.id, row.id));
     await db.insert(schema.activity).values({
@@ -223,8 +236,8 @@ export async function saveMeasurement(raw: SaveMeasurementInput): Promise<SaveMe
     .orderBy(desc(schema.measurements.createdAt));
 
   // Each GHL area field holds the TOTAL of the current named areas of that type
-  // (e.g. Patio / Deck Area = back patio + pool deck). Walkways and "other"
-  // areas have no field of their own; they're listed in the notes.
+  // (e.g. Patio / Deck Area = back patio + pool deck). Walkways, windows and
+  // "other" areas have no field of their own; they're listed in the notes.
   const values: Record<string, unknown> = {};
   const areas = currentAreas(history);
   const total = (s: Surface) => areas.filter((a) => a.surface === s).reduce((n, a) => n + a.sqft, 0);

@@ -2,6 +2,18 @@
 
 /* Pintos design tokens, taken from the approved prototype (Pintos CRM.dc.html). */
 @theme {
+  /* The customer page's total, when a choice changes it: a quick lift in brand orange that settles. */
+  --animate-price-pop: price-pop 420ms cubic-bezier(0.22, 1, 0.36, 1);
+  @keyframes price-pop {
+    0% {
+      transform: scale(1.07);
+      color: var(--color-brand);
+    }
+    100% {
+      transform: scale(1);
+    }
+  }
+
   --font-sans: var(--font-barlow), ui-sans-serif, system-ui, sans-serif;
   --font-display: var(--font-barlow-condensed), var(--font-barlow), sans-serif;
 

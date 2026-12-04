@@ -4,8 +4,9 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useMemo, useRef, useState, useTransition } from "react";
 import { Copy, ExternalLink, Mail, MessageSquare, Plus, Ruler, Trash2 } from "lucide-react";
-import type { EstimateChoice, EstimateLine, Frequency, PlanItem, PlanTerms, Service, Surface } from "@/lib/db/schema";
-import { SURFACE_LABEL } from "@/lib/measure/calc";
+import type { EstimateChoice, EstimateLine, Frequency, PackageOffer, PlanItem, PlanTerms, PriceUnit, Service, Surface } from "@/lib/db/schema";
+import { offerItems, type CarePackage, type PricedService } from "@/lib/packages/types";
+import { fmtQty, SURFACE_LABEL } from "@/lib/measure/calc";
 import {
   getMeasurePrefill,
   messageEstimate,
@@ -22,13 +23,18 @@ import {
   FREQUENCIES,
   frequencyLabel,
   lineTotal,
+  monthsOf,
   totals,
   UNIT_LABEL,
 } from "@/lib/estimates/pricing";
 import { fmtDate, money } from "@/lib/format";
+import { EstimatePhotos } from "@/components/estimate-photos";
 import { CustomerPicker, type Customer } from "@/components/customer-picker";
 import { Button, Card, Notice, Pill, SectionLabel } from "@/components/ui";
 import { MessagePreview } from "@/components/message-preview";
+import { DecimalInput } from "@/components/decimal-input";
+import { AddressAutocomplete } from "@/components/address-autocomplete";
+import { addServiceFromEstimate } from "@/lib/estimates/settings-actions";
 
 export interface BuilderEstimate {
   id: string | null;
@@ -45,14 +51,16 @@ export interface BuilderEstimate {
   ghlError: string | null;
   ghlEstimateId: string | null;
   ghlScheduleId: string | null;
+  /** Care Plan package on this estimate (frozen copy), if one was picked. */
+  /** Property options this estimate was built from. */
+  optionIds: string[];
+  photoIds: string[];
+  /** Packages offered for the homeowner to choose between. */
+  packageOffers: PackageOffer[];
 }
 
 const input =
   "w-full rounded-lg border border-line-field bg-surface px-2.5 py-2 text-[13px] md:py-1.5 font-semibold text-ink focus:border-sky focus:outline-none disabled:bg-field";
-const num = (s: string) => {
-  const n = Number(s.replace(/[,$\s]/g, ""));
-  return Number.isFinite(n) && n >= 0 ? n : 0;
-};
 const STATUS_TONE: Record<string, "good" | "warn" | "bad" | "neutral"> = {
   draft: "neutral",
   sent: "warn",
@@ -64,18 +72,30 @@ const STATUS_TONE: Record<string, "good" | "warn" | "bad" | "neutral"> = {
 export function EstimateBuilder({
   initial,
   services,
-  terms,
+  terms: baseTerms,
+  packages = [],
+  packagesLabel = "Service packages",
   planName,
   initialPrefill,
   autofillFromMeasure = false,
+  mapsKey = "",
+  canEditPrices = false,
 }: {
   initial: BuilderEstimate;
   services: Service[];
   terms: PlanTerms;
+  /** Active packages (one-time bundles, from Settings). */
+  packages?: CarePackage[];
+  /** What the packages are called (Settings). */
+  packagesLabel?: string;
   planName: string;
   initialPrefill: MeasurePrefill | null;
   /** Opened from Measure: start with one line per measured area type. */
   autofillFromMeasure?: boolean;
+  /** Google Maps key, for address suggestions. */
+  mapsKey?: string;
+  /** Admins can save a new service to the price list from here. */
+  canEditPrices?: boolean;
 }) {
   const router = useRouter();
   const estId = initial.id;
@@ -86,10 +106,20 @@ export function EstimateBuilder({
 
   const [customer, setCustomer] = useState<Customer | null>(initial.customer);
   const [address, setAddress] = useState(initial.propertyAddress);
+  // Filled in by us (not typed): picking another customer replaces it with theirs.
+  const addressGuessed = useRef(!initial.id);
+  // "Something not on the list": the inline form, for today's service or for an extra.
+  const [custom, setCustom] = useState<"today" | "extra" | null>(null);
   const [lines, setLines] = useState<EstimateLine[]>(initial.lines);
   const [planOffered, setPlanOffered] = useState(initial.planOffered);
   const [planItems, setPlanItems] = useState<PlanItem[]>(initial.planItems);
   const [notes, setNotes] = useState(initial.notes);
+  const [photoIds, setPhotoIds] = useState<string[]>(initial.photoIds);
+  // Offer the packages (one-time bundles): each is priced for this house and shown side by side.
+  const [offerAll, setOfferAll] = useState(initial.packageOffers.length > 0);
+  const [recommendedId, setRecommendedId] = useState<string | null>(initial.packageOffers.find((o) => o.recommended)?.package.id ?? null);
+  // Membership terms (packages don't change them: they're a separate, one-time discount).
+  const terms = baseTerms;
   const [prefill, setPrefill] = useState<MeasurePrefill | null>(initialPrefill);
   const [dirty, setDirty] = useState(false);
   const touch = () => setDirty(true);
@@ -101,7 +131,10 @@ export function EstimateBuilder({
     getMeasurePrefill(customer.id).then((p) => {
       if (!live) return;
       setPrefill(p);
-      if (!address && (p.address || customer.address)) setAddress(p.address ?? customer.address ?? "");
+      if ((!address || addressGuessed.current) && (p.address || customer.address)) {
+        setAddress(p.address ?? customer.address ?? "");
+        addressGuessed.current = true;
+      }
     });
     return () => {
       live = false;
@@ -151,7 +184,7 @@ export function EstimateBuilder({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [prefill]);
 
-  const addLine = (serviceId: string) => {
+  const addLine = (serviceId: string, optional = false) => {
     const s = byId.get(serviceId);
     if (!s) return;
     const m = measuredQty(s);
@@ -166,6 +199,7 @@ export function EstimateBuilder({
         minPrice: s.minPrice,
         // e.g. "Back patio 420 + Pool deck 600 sq ft" — shown to the customer under the line.
         description: m?.parts ? `${m.parts} sq ft` : "",
+        ...(optional ? { optional: true } : {}),
       },
     ]);
     touch();
@@ -219,10 +253,41 @@ export function EstimateBuilder({
     touch();
   };
 
+  /**
+   * A service priced for this house: the estimate line if it's on today's service, else its measured size.
+   * Null when there's no real size for it here (never a guessed or $0 price the customer would see).
+   */
+  const priceFor = (serviceId: string): PricedService | null => {
+    const s = byId.get(serviceId);
+    if (!s || !s.active) return null;
+    const onLine = lines.find((l) => l.serviceId === s.id);
+    const qty = s.unit === "flat" ? 1 : (onLine?.qty ?? measuredQty(s)?.sqft ?? 0);
+    if (!(qty > 0)) return null;
+    return { serviceId: s.id, name: s.name, unit: s.unit, qty, unitPrice: onLine?.unitPrice ?? s.price, minPrice: s.minPrice };
+  };
+  const offers = offerAll
+    ? packages
+        .map((p) => {
+          const items = offerItems(p, priceFor);
+          // Services in the package that can't be priced for this house yet, so they're left out.
+          const missing = p.items.filter((it) => byId.get(it.serviceId)?.active && !priceFor(it.serviceId)).map((it) => byId.get(it.serviceId)!.name);
+          return { pkg: p, items, missing, t: totals(lines, null, terms, { name: p.name, discountPct: p.discountPct, items }) };
+        })
+        .filter((o) => o.items.length)
+    : [];
+  const unpriced = [...new Set(offers.flatMap((o) => o.missing))];
+  // Why a package can't be offered: it has no services set up yet, or none of its services has a size at this house.
+  const emptyPackages = packages.filter((p) => !p.items.some((it) => byId.get(it.serviceId)?.active));
+  const unmeasured = offerAll
+    ? [...new Set(packages.filter((p) => !emptyPackages.includes(p) && !offerItems(p, priceFor).length).flatMap((p) => p.items.map((it) => byId.get(it.serviceId)).filter((x) => x?.active).map((x) => x!.name)))]
+    : [];
+
   const preselected = planItems.filter((p) => !p.optional);
   const oneTime = totals(lines, null, terms);
   const withPlan = planOffered && preselected.length ? totals(lines, preselected, terms) : null;
   const onLines = new Set(planItems.map((p) => p.name));
+  /** What the same plan visits would cost a year at standard prices. */
+  const standardAnnual = preselected.reduce((s, p) => s + p.fullPrice * (12 / monthsOf(p.frequency)), 0);
 
   /* ---------------- save / send ---------------- */
   const [pending, start] = useTransition();
@@ -251,6 +316,18 @@ export function EstimateBuilder({
     planOffered,
     planItems: planOffered ? planItems : [],
     notes,
+    packageChoice:
+      offerAll
+        ? {
+            recommendedId,
+            prices: [...new Set(packages.flatMap((p) => p.items.map((i) => i.serviceId)))]
+              .map((id) => priceFor(id))
+              .filter((x): x is PricedService => !!x)
+              .map((x) => ({ serviceId: x.serviceId, qty: x.qty, unitPrice: x.unitPrice })),
+          }
+        : null,
+    optionIds: initial.optionIds,
+    photoIds,
   });
 
   const save = (then?: "send") =>
@@ -279,7 +356,7 @@ export function EstimateBuilder({
         return;
       }
       setResult(shown);
-      router.refresh();
+      // saveEstimate/sendEstimate revalidate this page, so fresh data arrives with the response.
     });
 
   // Email/Text via GHL: first show exactly what will be sent, then send on confirm.
@@ -298,6 +375,117 @@ export function EstimateBuilder({
     });
 
   const isSent = status !== "draft" || !!link;
+
+  /** One service row, used for today's work and for the extras the customer can add. */
+  const lineRow = (l: EstimateLine, i: number) => {
+    const s = l.serviceId ? byId.get(l.serviceId) : undefined;
+    const m = s ? measuredQty(s) : undefined;
+    return (
+      <li key={i} className="rounded-xl border border-line-soft bg-surface-soft p-3">
+        <div className="flex flex-wrap items-start gap-2">
+          <div className="order-1 min-w-0 flex-1 basis-[calc(100%-3rem)] sm:min-w-[180px] sm:basis-auto">
+            <div className="text-[13.5px] font-extrabold text-ink">{l.name}</div>
+            <div className="text-[11.5px] font-semibold text-muted">
+              {describeLine(l)}
+              {l.minPrice > 0 && ` · min ${money(l.minPrice)}`}
+              {m && l.unit !== "flat" && (
+                <span className="ml-1 text-good">
+                  · measured {fmtQty(s!.measureSurface!, m.sqft)}{m.parts ? ` (${m.parts})` : ""} on {fmtDate(m.when)}
+                </span>
+              )}
+            </div>
+          </div>
+          {l.unit !== "flat" && (
+            <label className="order-3 min-w-0 flex-1 sm:w-[110px] sm:flex-none">
+              <span className="sr-only">Quantity</span>
+              <div className="relative">
+                <DecimalInput
+                  aria-label={`${l.name} quantity`}
+                  disabled={locked}
+                  value={l.qty}
+                  onValue={(n) => setLine(i, { qty: n })}
+                  className={`${input} pr-12`}
+                />
+                <span className="pointer-events-none absolute top-1/2 -translate-y-1/2 right-2 text-[11px] font-bold text-faint">
+                  {UNIT_LABEL[l.unit].short || "qty"}
+                </span>
+              </div>
+            </label>
+          )}
+          <label className="order-3 min-w-0 flex-1 sm:w-[104px] sm:flex-none">
+            <span className="sr-only">Unit price</span>
+            <div className="relative">
+              <span className="pointer-events-none absolute top-1/2 -translate-y-1/2 left-2 text-[12px] font-bold text-faint">$</span>
+              <DecimalInput
+                aria-label={`${l.name} price`}
+                disabled={locked}
+                value={l.unitPrice}
+                onValue={(n) => setLine(i, { unitPrice: n })}
+                className={`${input} pl-5`}
+              />
+            </div>
+          </label>
+          <div className="order-3 w-[88px] pt-1.5 text-right text-[14px] font-extrabold text-ink">{money(lineTotal(l))}</div>
+          {!locked && (
+            <button
+              type="button"
+              aria-label={`Remove ${l.name}`}
+              onClick={() => {
+                setLines((ls) => ls.filter((_, j) => j !== i));
+                touch();
+              }}
+              className="order-2 flex size-10 cursor-pointer items-center justify-center rounded-lg text-subtle hover:bg-hover hover:text-bad sm:order-last sm:size-8"
+            >
+              <Trash2 size={15} aria-hidden />
+            </button>
+          )}
+        </div>
+        <input
+          value={l.description}
+          disabled={locked}
+          onChange={(e) => setLine(i, { description: e.target.value })}
+          placeholder={
+            l.optional ? "Why it's worth adding — e.g. gutters are full on the north side" : "Note for this line (optional) — e.g. includes front walkway"
+          }
+          aria-label={`${l.name} note`}
+          className={`${input} mt-2 text-[12.5px]`}
+        />
+        {!locked && (
+          <button
+            type="button"
+            onClick={() => setLine(i, { optional: !l.optional })}
+            className="mt-1.5 cursor-pointer text-[12px] font-extrabold text-blue hover:text-brand"
+          >
+            {l.optional ? "↑ Move to today's service" : "↓ Make it an extra the customer can add"}
+          </button>
+        )}
+      </li>
+    );
+  };
+  // Named lengths / counts / areas from Measure (fence 140 ft, 24 solar panels) not on the estimate yet.
+  const unitOf = (surf: Surface): PriceUnit => (surf === "length" ? "linear_ft" : surf === "count" ? "each" : "sqft");
+  const pendingItems = (prefill?.items ?? []).filter((it) => !lines.some((l) => l.name.toLowerCase().includes(it.label.toLowerCase())));
+  const addMeasuredItem = (it: NonNullable<MeasurePrefill["items"]>[number], serviceId: string) => {
+    const s = serviceId ? byId.get(serviceId) : undefined;
+    const unit = s?.unit ?? unitOf(it.surface);
+    setLines((ls) => [
+      ...ls,
+      {
+        serviceId: s?.id ?? null,
+        name: s ? `${s.name} (${it.label})` : it.label,
+        unit,
+        qty: unit === "flat" ? 1 : it.qty,
+        unitPrice: s?.price ?? 0,
+        minPrice: s?.minPrice ?? 0,
+        description: `${it.label}: ${fmtQty(it.surface, it.qty)} measured`,
+        optional: true,
+      },
+    ]);
+    touch();
+  };
+  const todayIdx = lines.flatMap((l, i) => (l.optional ? [] : [i]));
+  const extraIdx = lines.flatMap((l, i) => (l.optional ? [i] : []));
+  const extrasTotal = extraIdx.reduce((t, i) => t + lineTotal(lines[i]), 0);
 
   return (
     <div className="grid items-start gap-3.5 xl:grid-cols-[1fr_360px]">
@@ -322,19 +510,47 @@ export function EstimateBuilder({
               }}
             />
           )}
-          <label className="block rounded-2xl border border-line bg-surface px-4 py-3 shadow-sm">
-            <span className="mb-1.5 block text-[10.5px] font-extrabold tracking-[1px] text-[#8AA0B8]">SERVICE ADDRESS</span>
-            <input
+          <div className="rounded-2xl border border-line bg-surface px-4 py-3 shadow-sm">
+            <span id="service-address" className="mb-1.5 block text-[10.5px] font-extrabold tracking-[1px] text-[#8AA0B8]">SERVICE ADDRESS</span>
+            <AddressAutocomplete
+              mapsKey={mapsKey}
               value={address}
               disabled={locked}
-              onChange={(e) => {
-                setAddress(e.target.value);
+              onChange={(t) => {
+                setAddress(t);
+                addressGuessed.current = false;
+                touch();
+              }}
+              onSelect={(a) => {
+                setAddress(a.formatted);
+                addressGuessed.current = false;
                 touch();
               }}
               placeholder="Where the work is done"
-              className={input}
+              inputClassName={input}
             />
-          </label>
+          {!locked && (prefill?.addresses ?? []).filter((a) => a !== address).length > 0 && (
+            <div className="mt-2 flex flex-wrap items-center gap-1.5" data-testid="address-suggestions">
+              <span className="text-[11.5px] font-bold text-muted">{address ? "Or use:" : "Known addresses:"}</span>
+              {(prefill?.addresses ?? [])
+                .filter((a) => a !== address)
+                .map((a) => (
+                  <button
+                    key={a}
+                    type="button"
+                    onClick={() => {
+                      setAddress(a);
+                      addressGuessed.current = false;
+                      touch();
+                    }}
+                    className="max-w-full cursor-pointer truncate rounded-full border border-dashed border-[#9CC3DE] px-2.5 py-1 text-[12px] font-extrabold text-blue hover:bg-[#EAF4FB]"
+                  >
+                    {a}
+                  </button>
+                ))}
+            </div>
+          )}
+          </div>
         </div>
 
         {/* ---- today's services ---- */}
@@ -366,94 +582,20 @@ export function EstimateBuilder({
             </p>
           )}
 
-          {lines.length === 0 && <p className="mb-3 text-[12.5px] font-semibold text-faint">Add the services for this job.</p>}
+          {todayIdx.length === 0 && <p className="mb-3 text-[12.5px] font-semibold text-faint">Add the services for this job.</p>}
           <ul className="space-y-2">
-            {lines.map((l, i) => {
-              const s = l.serviceId ? byId.get(l.serviceId) : undefined;
-              const m = s ? measuredQty(s) : undefined;
-              return (
-                <li key={i} className="rounded-xl border border-line-soft bg-surface-soft p-3">
-                  <div className="flex flex-wrap items-start gap-2">
-                    <div className="order-1 min-w-0 flex-1 basis-[calc(100%-3rem)] sm:min-w-[180px] sm:basis-auto">
-                      <div className="text-[13.5px] font-extrabold text-ink">{l.name}</div>
-                      <div className="text-[11.5px] font-semibold text-muted">
-                        {describeLine(l)}
-                        {l.minPrice > 0 && ` · min ${money(l.minPrice)}`}
-                        {m && l.unit !== "flat" && (
-                          <span className="ml-1 text-good">
-                            · measured {m.sqft.toLocaleString("en-US")} sq ft{m.parts ? ` (${m.parts})` : ""} on {fmtDate(m.when)}
-                          </span>
-                        )}
-                      </div>
-                    </div>
-                    {l.unit !== "flat" && (
-                      <label className="order-3 min-w-0 flex-1 sm:w-[110px] sm:flex-none">
-                        <span className="sr-only">Quantity</span>
-                        <div className="relative">
-                          <input
-                            inputMode="decimal"
-                            aria-label={`${l.name} quantity`}
-                            disabled={locked}
-                            value={String(l.qty)}
-                            onChange={(e) => setLine(i, { qty: num(e.target.value) })}
-                            className={`${input} pr-12`}
-                          />
-                          <span className="pointer-events-none absolute top-1/2 -translate-y-1/2 right-2 text-[11px] font-bold text-faint">
-                            {UNIT_LABEL[l.unit].short || "qty"}
-                          </span>
-                        </div>
-                      </label>
-                    )}
-                    <label className="order-3 min-w-0 flex-1 sm:w-[104px] sm:flex-none">
-                      <span className="sr-only">Unit price</span>
-                      <div className="relative">
-                        <span className="pointer-events-none absolute top-1/2 -translate-y-1/2 left-2 text-[12px] font-bold text-faint">$</span>
-                        <input
-                          inputMode="decimal"
-                          aria-label={`${l.name} price`}
-                          disabled={locked}
-                          value={String(l.unitPrice)}
-                          onChange={(e) => setLine(i, { unitPrice: num(e.target.value) })}
-                          className={`${input} pl-5`}
-                        />
-                      </div>
-                    </label>
-                    <div className="order-3 w-[88px] pt-1.5 text-right text-[14px] font-extrabold text-ink">{money(lineTotal(l))}</div>
-                    {!locked && (
-                      <button
-                        type="button"
-                        aria-label={`Remove ${l.name}`}
-                        onClick={() => {
-                          setLines((ls) => ls.filter((_, j) => j !== i));
-                          touch();
-                        }}
-                        className="order-2 flex size-10 cursor-pointer items-center justify-center rounded-lg text-subtle hover:bg-hover hover:text-bad sm:order-last sm:size-8"
-                      >
-                        <Trash2 size={15} aria-hidden />
-                      </button>
-                    )}
-                  </div>
-                  <input
-                    value={l.description}
-                    disabled={locked}
-                    onChange={(e) => setLine(i, { description: e.target.value })}
-                    placeholder="Note for this line (optional) — e.g. includes front walkway"
-                    aria-label={`${l.name} note`}
-                    className={`${input} mt-2 text-[12.5px]`}
-                  />
-                </li>
-              );
-            })}
+            {todayIdx.map((i) => lineRow(lines[i], i))}
           </ul>
 
           {!locked && (
             <select
               aria-label="Add a service"
               value=""
-              onChange={(e) => addLine(e.target.value)}
+              onChange={(e) => (e.target.value === "custom" ? setCustom("today") : addLine(e.target.value))}
               className={`${input} mt-3 cursor-pointer font-extrabold text-blue`}
             >
               <option value="">+ Add a service…</option>
+              <option value="custom">+ Something not on the list…</option>
               {active.map((s) => (
                 <option key={s.id} value={s.id}>
                   {s.name} — {money(s.price)} {UNIT_LABEL[s.unit].per}
@@ -462,15 +604,226 @@ export function EstimateBuilder({
               ))}
             </select>
           )}
+          {custom === "today" && (
+            <CustomServiceForm
+              canSave={canEditPrices}
+              extra={false}
+              onCancel={() => setCustom(null)}
+              onAdd={(line) => {
+                setLines((ls) => [...ls, line]);
+                setCustom(null);
+                touch();
+                if (line.serviceId) router.refresh();
+              }}
+            />
+          )}
         </Card>
 
-        {/* ---- maintenance plan ---- */}
+        {/* ---- extras the customer can add (upsells) ---- */}
+        {(!locked || extraIdx.length > 0) && (
+          <Card>
+            <div className="flex flex-wrap items-baseline justify-between gap-2">
+              <div className="text-[15px] font-extrabold">Extras the customer can add</div>
+              {extraIdx.length > 0 && <span className="text-[12.5px] font-extrabold text-ink-2 tabular-nums">+{money(extrasTotal)} if they add all</span>}
+            </div>
+            <p className="mt-0.5 mb-3 text-[12px] font-semibold text-muted">
+              Other things you saw or measured. They aren&apos;t in the price: the customer ticks the ones they want on their estimate. Ones they skip are saved on
+              their profile to offer again.
+            </p>
+            {extraIdx.length > 0 && <ul className="mb-3 space-y-2">{extraIdx.map((i) => lineRow(lines[i], i))}</ul>}
+            {!locked && pendingItems.length > 0 && (
+              <div className="mb-3 rounded-xl border border-dashed border-[#9CC3DE] bg-[#F4F9FD] p-3" data-testid="measured-items">
+                <div className="mb-2 text-[12px] font-extrabold text-ink-2">Measured, not priced yet</div>
+                <ul className="space-y-2">
+                  {pendingItems.map((it) => {
+                    const unit = unitOf(it.surface);
+                    const word = it.label.toLowerCase().split(/\s+/)[0];
+                    // Services priced the same way first, ones whose name matches the item at the top.
+                    const choices = [...active].sort(
+                      (a, b) =>
+                        Number(b.name.toLowerCase().includes(word)) - Number(a.name.toLowerCase().includes(word)) ||
+                        Number(b.unit === unit) - Number(a.unit === unit),
+                    );
+                    return (
+                      <li key={`${it.surface}-${it.label}`} className="flex flex-wrap items-center gap-2">
+                        <span className="min-w-0 flex-1 text-[13px] font-extrabold text-ink">
+                          {it.label} <span className="font-semibold text-muted">· {fmtQty(it.surface, it.qty)}</span>
+                        </span>
+                        <select
+                          aria-label={`Price ${it.label} as`}
+                          value=""
+                          onChange={(e) => addMeasuredItem(it, e.target.value === "custom" ? "" : e.target.value)}
+                          className={`${input} w-full cursor-pointer font-extrabold text-blue sm:w-[260px]`}
+                        >
+                          <option value="">Add as an extra, priced as…</option>
+                          {choices.map((sv) => (
+                            <option key={sv.id} value={sv.id}>
+                              {sv.name} — {money(sv.price)} {UNIT_LABEL[sv.unit].per}
+                            </option>
+                          ))}
+                          <option value="custom">My own price (enter it next)</option>
+                        </select>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </div>
+            )}
+            {!locked && (
+              <select
+                aria-label="Add an extra"
+                value=""
+                onChange={(e) => (e.target.value === "custom" ? setCustom("extra") : addLine(e.target.value, true))}
+                className={`${input} cursor-pointer font-extrabold text-blue`}
+              >
+                <option value="">+ Add an extra…</option>
+                <option value="custom">+ Something not on the list…</option>
+                {active
+                  .filter((s) => !lines.some((l) => l.serviceId === s.id))
+                  .map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.name} — {money(s.price)} {UNIT_LABEL[s.unit].per}
+                      {measuredQty(s) ? " (measured)" : ""}
+                    </option>
+                  ))}
+              </select>
+            )}
+          {custom === "extra" && (
+            <CustomServiceForm
+              canSave={canEditPrices}
+              extra={true}
+              onCancel={() => setCustom(null)}
+              onAdd={(line) => {
+                setLines((ls) => [...ls, line]);
+                setCustom(null);
+                touch();
+                if (line.serviceId) router.refresh();
+              }}
+            />
+          )}
+          </Card>
+        )}
+
+        {/* ---- photos of the work areas ---- */}
+        <EstimatePhotos
+          contactId={customer?.id ?? null}
+          estimateId={estId}
+          locked={locked}
+          photoIds={photoIds}
+          serviceNames={lines.map((l) => l.name)}
+          onChange={(ids) => {
+            setPhotoIds(ids);
+            touch();
+          }}
+        />
+
+        {/* ---- packages (one-time bundles) ---- */}
+        {packages.length > 0 && (
+          <Card>
+            <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div className="text-[15px] font-extrabold">{packagesLabel}</div>
+                <div className="text-[12px] font-semibold text-muted">
+                  One-time bundles: the customer can pick one, and its % comes off those services today. Not recurring.
+                </div>
+              </div>
+              <label className="flex cursor-pointer items-center gap-2 text-[13px] font-extrabold text-ink">
+                <input
+                  type="checkbox"
+                  className="size-4 accent-brand"
+                  checked={offerAll}
+                  disabled={locked}
+                  onChange={(e) => {
+                    setOfferAll(e.target.checked);
+                    touch();
+                  }}
+                />
+                Offer {packagesLabel.toLowerCase()}
+              </label>
+            </div>
+
+            {offerAll && (
+              <div className="mt-3 space-y-2" data-testid="package-offers">
+                <p className="text-[12px] font-semibold text-muted">
+                  The customer sees each package priced for this house next to &ldquo;just the services above&rdquo;, and picks one. Services in a package that
+                  aren&apos;t on today&apos;s list get added if they pick it. Tap ☆ to recommend one.
+                </p>
+                {emptyPackages.length > 0 && (
+                  <p className="rounded-lg bg-[#FFF7E6] px-2.5 py-2 text-[12px] font-bold text-warn" data-testid="packages-empty">
+                    {emptyPackages.length === packages.length
+                      ? `${packages.map((p) => p.name).join(", ")} don't have any services in them yet, so there's nothing to price. `
+                      : `${emptyPackages.map((p) => p.name).join(" and ")} ${emptyPackages.length === 1 ? "has" : "have"} no services yet, so ${emptyPackages.length === 1 ? "it's" : "they're"} left out. `}
+                    Choose what each package includes in{" "}
+                    <Link href="/settings/packages" className="underline">
+                      Settings → {packagesLabel}
+                    </Link>
+                    .
+                  </p>
+                )}
+                {unmeasured.length > 0 && (
+                  <p className="rounded-lg bg-[#FFF7E6] px-2.5 py-2 text-[12px] font-bold text-warn">
+                    Not priced for this house yet: {unmeasured.join(", ")}. Measure {unmeasured.length === 1 ? "it" : "them"} or add {unmeasured.length === 1 ? "it" : "them"} to today&apos;s service, and the package{packages.length === 1 ? "" : "s"} will show up here.
+                  </p>
+                )}
+                {unpriced.length > 0 && (
+                  <p className="rounded-lg bg-[#FFF7E6] px-2.5 py-2 text-[12px] font-bold text-warn" data-testid="offers-unpriced">
+                    Left out of the packages for now: {unpriced.join(", ")}. There&apos;s no size for {unpriced.length === 1 ? "it" : "them"} at this house — measure {unpriced.length === 1 ? "it" : "them"} or add {unpriced.length === 1 ? "it" : "them"} to today&apos;s service to include {unpriced.length === 1 ? "it" : "them"}.
+                  </p>
+                )}
+                {offers.map(({ pkg: p, items, t }) => (
+                  <div key={p.id} className={`rounded-xl border p-3 ${recommendedId === p.id ? "border-brand bg-[#FFF7F0]" : "border-line-soft bg-surface-soft"}`}>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="text-[14px] font-extrabold text-ink">
+                        {p.name} <span className="text-[12px] font-bold text-muted">{p.discountPct}% off</span>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={locked}
+                        aria-pressed={recommendedId === p.id}
+                        onClick={() => {
+                          setRecommendedId((r) => (r === p.id ? null : p.id));
+                          touch();
+                        }}
+                        className={`min-h-9 cursor-pointer rounded-full px-3 text-[12px] font-extrabold ${recommendedId === p.id ? "bg-brand text-white" : "border border-line-field text-ink-2 hover:border-brand"}`}
+                      >
+                        {recommendedId === p.id ? "★ Recommended" : "☆ Recommend"}
+                      </button>
+                    </div>
+                    <ul className="mt-1.5 text-[12px] font-semibold text-ink-2">
+                      {items.map((i) => {
+                        const full = lineTotal(i);
+                        const added = !lines.some((l) => !l.optional && l.serviceId && l.serviceId === i.serviceId);
+                        return (
+                          <li key={`${i.serviceId}-${i.name}`} className="flex justify-between gap-2">
+                            <span>
+                              {i.name}
+                              {added && <span className="ml-1 font-bold text-blue">+ added to today</span>}
+                            </span>
+                            <span className="shrink-0">
+                              <span className="mr-1 text-faint line-through">{money(full)}</span>
+                              {money(full - (full * p.discountPct) / 100)}
+                            </span>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                    <div className="mt-1.5 text-[12px] font-extrabold text-ink">
+                      Today with {p.name}: {money(t.today)} <span className="font-bold text-good">· saves {money(t.packageDiscount)}</span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </Card>
+        )}
+
+        {/* ---- membership (recurring plan) ---- */}
         <Card>
           <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
             <div>
               <div className="text-[15px] font-extrabold">{planName}</div>
               <div className="text-[12px] font-semibold text-muted">
-                Per-visit price starts at {terms.maintenancePct}% of the full price · joining takes{" "}
+                Recurring membership · per-visit price starts at {terms.maintenancePct}% of the full price · joining takes{" "}
                 {terms.tierEnabled ? `${terms.discountPct}–${terms.tierPct}%` : `${terms.discountPct}%`} off today
               </div>
             </div>
@@ -485,7 +838,7 @@ export function EstimateBuilder({
                   touch();
                 }}
               />
-              Offer a plan
+              Offer the membership
             </label>
           </div>
 
@@ -497,7 +850,8 @@ export function EstimateBuilder({
                     <div className="order-1 min-w-0 flex-1 basis-[calc(100%-3rem)] sm:min-w-[160px] sm:basis-auto">
                       <div className="text-[13.5px] font-extrabold text-ink">{p.name}</div>
                       <div className="text-[11.5px] font-semibold text-muted">
-                        Full price {money(p.fullPrice)}
+                        Standard {money(p.fullPrice)}
+                        {p.perVisit < p.fullPrice && <span className="text-good"> · member saves {money(p.fullPrice - p.perVisit)}/visit</span>}
                         {p.unit !== "flat" && p.unit !== "each" && ` · ${p.qty.toLocaleString("en-US")} ${UNIT_LABEL[p.unit].short}`}
                       </div>
                     </div>
@@ -508,7 +862,7 @@ export function EstimateBuilder({
                       onChange={(e) => setPlan(i, { frequency: e.target.value as Frequency })}
                       className={`${input} order-3 min-w-0 flex-1 sm:w-[150px] sm:flex-none`}
                     >
-                      {FREQUENCIES.filter((f) => terms.frequencies.includes(f.id)).map((f) => (
+                      {FREQUENCIES.filter((f) => terms.frequencies.includes(f.id) || f.id === p.frequency).map((f) => (
                         <option key={f.id} value={f.id}>
                           {f.label}
                         </option>
@@ -518,12 +872,11 @@ export function EstimateBuilder({
                       <span className="sr-only">Per visit</span>
                       <div className="relative">
                         <span className="pointer-events-none absolute top-1/2 -translate-y-1/2 left-2 text-[12px] font-bold text-faint">$</span>
-                        <input
-                          inputMode="decimal"
+                        <DecimalInput
                           aria-label={`${p.name} price per visit`}
                           disabled={locked}
-                          value={String(p.perVisit)}
-                          onChange={(e) => setPlan(i, { perVisit: num(e.target.value) })}
+                          value={p.perVisit}
+                          onValue={(n) => setPlan(i, { perVisit: n })}
                           className={`${input} pl-5 pr-12`}
                         />
                         <span className="pointer-events-none absolute top-1/2 -translate-y-1/2 right-2 text-[11px] font-bold text-faint">/visit</span>
@@ -623,10 +976,31 @@ export function EstimateBuilder({
           <div className="font-display text-[28px] font-extrabold" data-testid="one-time-total">
             {money(oneTime.today)}
           </div>
+          {extraIdx.length > 0 && (
+            <div className="text-[12px] font-bold text-[#CDDDEE]" data-testid="extras-summary">
+              + {extraIdx.length} extra{extraIdx.length === 1 ? "" : "s"} offered (up to {money(extrasTotal)})
+            </div>
+          )}
 
+          {offerAll && offers.length > 0 && (
+            <div className="mt-3 space-y-1.5 rounded-xl bg-white/[0.07] p-3" data-testid="offers-summary">
+              <div className="text-[11px] font-extrabold tracking-[0.6px] text-[#F9C08A]">OR WITH A PACKAGE (TODAY)</div>
+              {offers.map(({ pkg: p, t }) => (
+                <div key={p.id} className="flex items-baseline justify-between text-[12.5px] font-bold text-[#CDDDEE]">
+                  <span>
+                    {recommendedId === p.id ? "★ " : ""}
+                    {p.name} ({p.discountPct}% off)
+                  </span>
+                  <span className="text-right">
+                    <span className="text-[15px] font-extrabold text-[#F9A03F]">{money(t.today)}</span>
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
           {withPlan?.plan && (
             <div className="mt-3 rounded-xl bg-white/[0.07] p-3">
-              <div className="text-[11px] font-extrabold tracking-[0.6px] text-[#F9C08A]">IF THEY JOIN THE PLAN</div>
+              <div className="text-[11px] font-extrabold tracking-[0.6px] text-[#F9C08A]">IF THEY JOIN THE MEMBERSHIP</div>
               <div className="mt-1 flex items-baseline justify-between">
                 <span className="text-[12.5px] font-bold text-[#CDDDEE]">Today ({withPlan.discountPct}% off)</span>
                 <span className="font-display text-[22px] font-extrabold text-[#F9A03F]" data-testid="plan-today-total">
@@ -639,6 +1013,14 @@ export function EstimateBuilder({
                   {money(withPlan.plan.billingAmount)}
                 </span>
               </div>
+              {standardAnnual > withPlan.plan.annual && (
+                <div className="mt-1 flex items-baseline justify-between text-[12.5px] font-bold text-[#CDDDEE]">
+                  <span>Member saves per year</span>
+                  <span className="text-[15px] font-extrabold text-[#7EE2A8]" data-testid="plan-savings">
+                    {money(standardAnnual - withPlan.plan.annual)}
+                  </span>
+                </div>
+              )}
               <div className="mt-2 border-t border-white/10 pt-2 text-[11.5px] leading-relaxed font-semibold text-[#9FB8D0]">
                 {withPlan.plan.visits.map((v) => (
                   <div key={v.month}>
@@ -649,17 +1031,17 @@ export function EstimateBuilder({
             </div>
           )}
           {planOffered && planItems.length > 0 && !preselected.length && (
-            <div className="mt-3 text-[11.5px] font-bold text-[#F9C08A]">All plan items are optional — the homeowner builds the plan.</div>
+            <div className="mt-3 text-[11.5px] font-bold text-[#F9C08A]">All membership items are optional — the homeowner builds it.</div>
           )}
 
           {!locked && (
             <div className="mt-4 flex flex-col gap-2">
-              <Button disabled={pending || !customer || !lines.length} onClick={() => save("send")}>
+              <Button disabled={pending || !customer || !todayIdx.length} onClick={() => save("send")}>
                 {pending ? "Working…" : isSent ? (dirty ? "Save & update customer's page" : "Re-send / refresh link") : "Save & send to customer"}
               </Button>
               <button
                 type="button"
-                disabled={pending || !customer || !lines.length}
+                disabled={pending || !customer || !todayIdx.length}
                 onClick={() => {
                   // Open the tab right away (browsers block tabs opened after a wait), then point it at the preview.
                   const tab = window.open("about:blank", "_blank");
@@ -689,7 +1071,7 @@ export function EstimateBuilder({
               </button>
               <button
                 type="button"
-                disabled={pending || !customer || !lines.length || (!dirty && !!estId)}
+                disabled={pending || !customer || !todayIdx.length || (!dirty && !!estId)}
                 onClick={() => save()}
                 className="cursor-pointer rounded-[10px] border border-[#2A4A6C] py-2 text-[12.5px] font-extrabold text-[#CDDDEE] hover:bg-white/5 disabled:cursor-not-allowed disabled:opacity-50"
               >
@@ -789,6 +1171,118 @@ function DecisionBanner({ initial }: { initial: BuilderEstimate }) {
       ) : (
         <div className="text-[15px] font-extrabold text-bad">The customer declined this estimate.</div>
       )}
+    </div>
+  );
+}
+
+const UNIT_CHOICES: { id: PriceUnit; label: string; qty: string }[] = [
+  { id: "sqft", label: "Per square foot", qty: "Square feet" },
+  { id: "linear_ft", label: "Per linear foot", qty: "Linear feet" },
+  { id: "each", label: "Per window / each", qty: "How many" },
+  { id: "flat", label: "Set amount", qty: "" },
+];
+
+/** A service that isn't in the price list: priced here, and (admins) saved to Settings for next time. */
+function CustomServiceForm({
+  canSave,
+  extra,
+  onAdd,
+  onCancel,
+}: {
+  canSave: boolean;
+  extra: boolean;
+  onAdd: (line: EstimateLine) => void;
+  onCancel: () => void;
+}) {
+  const [name, setName] = useState("");
+  const [unit, setUnit] = useState<PriceUnit>("sqft");
+  const [qty, setQty] = useState(0);
+  const [price, setPrice] = useState(0);
+  const [save, setSave] = useState(false);
+  const [error, setError] = useState("");
+  const [pending, start] = useTransition();
+  const u = UNIT_CHOICES.find((x) => x.id === unit)!;
+  const total = lineTotal({ unit, qty, unitPrice: price, minPrice: 0 });
+
+  const add = () => {
+    setError("");
+    if (name.trim().length < 2) return setError("Name the service.");
+    if (!(price > 0)) return setError(unit === "flat" ? "Enter the amount." : "Enter the price per unit.");
+    if (unit !== "flat" && !(qty > 0)) return setError(`Enter the ${u.qty.toLowerCase()}.`);
+    start(async () => {
+      let serviceId: string | null = null;
+      if (save) {
+        const r = await addServiceFromEstimate({ name: name.trim(), unit, price });
+        if (r.error) return setError(r.error);
+        serviceId = r.id ?? null;
+      }
+      onAdd({
+        serviceId,
+        name: name.trim(),
+        unit,
+        qty: unit === "flat" ? 1 : qty,
+        unitPrice: price,
+        minPrice: 0,
+        description: "",
+        ...(extra ? { optional: true } : {}),
+      });
+    });
+  };
+
+  return (
+    <div className="mt-3 rounded-xl border border-[#9CC3DE] bg-[#F4F9FD] p-3" data-testid="custom-service">
+      <div className="mb-2 text-[13px] font-extrabold text-ink">{extra ? "New extra" : "New service"}</div>
+      <div className="grid gap-2.5 sm:grid-cols-2">
+        <label className="block sm:col-span-2">
+          <span className="mb-1 block text-[11.5px] font-extrabold text-ink-2">Service name</span>
+          <input value={name} onChange={(e) => setName(e.target.value)} maxLength={80} placeholder="e.g. Pergola cleaning" className={input} />
+        </label>
+        <label className="block">
+          <span className="mb-1 block text-[11.5px] font-extrabold text-ink-2">Priced</span>
+          <select value={unit} onChange={(e) => setUnit(e.target.value as PriceUnit)} className={`${input} cursor-pointer`}>
+            {UNIT_CHOICES.map((x) => (
+              <option key={x.id} value={x.id}>
+                {x.label}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="block">
+          <span className="mb-1 block text-[11.5px] font-extrabold text-ink-2">{unit === "flat" ? "Amount ($)" : `Price ${UNIT_LABEL[unit].per} ($)`}</span>
+          <DecimalInput value={price} onValue={setPrice} placeholder="0.00" className={input} />
+        </label>
+        {unit !== "flat" && (
+          <label className="block">
+            <span className="mb-1 block text-[11.5px] font-extrabold text-ink-2">{u.qty} at this property</span>
+            <DecimalInput value={qty} onValue={setQty} placeholder="0" className={input} />
+          </label>
+        )}
+        <div className="flex items-end justify-end pb-2 text-[14px] font-extrabold text-ink tabular-nums">{money(total)}</div>
+      </div>
+      {canSave ? (
+        <label className="mt-2.5 flex cursor-pointer items-start gap-2 text-[12.5px] font-bold text-ink-2">
+          <input type="checkbox" checked={save} onChange={(e) => setSave(e.target.checked)} className="mt-0.5 size-4 accent-[var(--color-brand)]" />
+          <span>
+            Save to my price list for future estimates
+            <span className="block text-[11.5px] font-semibold text-muted">Adds it to Settings → Services &amp; Prices at this price.</span>
+          </span>
+        </label>
+      ) : (
+        <p className="mt-2.5 text-[11.5px] font-semibold text-muted">Only for this estimate. An admin can add it to the price list in Settings.</p>
+      )}
+      {error && (
+        <div className="mt-2">
+          <Notice tone="error">{error}</Notice>
+        </div>
+      )}
+      <div className="mt-3 flex gap-2">
+        <Button type="button" disabled={pending} onClick={add}>
+          {pending ? "Saving…" : extra ? "Add extra" : "Add service"}
+        </Button>
+        <button type="button" onClick={onCancel} className="cursor-pointer rounded-lg px-3 text-[13px] font-extrabold text-muted hover:text-ink">
+          Cancel
+        </button>
+      </div>
     </div>
   );
 }

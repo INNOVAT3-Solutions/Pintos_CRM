@@ -2,11 +2,12 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { Briefcase, Filter, LayoutGrid, MapPin, Users } from "lucide-react";
+import { Briefcase, Filter, LayoutGrid, MapPin, MessageSquare, Users } from "lucide-react";
 
-/** Phone-only tab bar: the five screens field staff use most, in thumb reach. Everything else is in the top menu. */
+/** Phone and upright-tablet tab bar: the six screens field staff use most, in thumb reach. Everything else is in the top menu. */
 const TABS = [
   { href: "/dashboard", label: "Home", icon: LayoutGrid },
+  { href: "/messages", label: "Messages", icon: MessageSquare },
   { href: "/pipeline", label: "Pipeline", icon: Filter },
   { href: "/jobs", label: "Jobs", icon: Briefcase },
   { href: "/customers", label: "Customers", icon: Users },
@@ -19,9 +20,9 @@ export function BottomNav({ badges }: { badges: Record<string, string> }) {
   return (
     <nav
       aria-label="Quick"
-      className="no-print shrink-0 border-t border-line bg-surface pb-[env(safe-area-inset-bottom)] md:hidden"
+      className="no-print shrink-0 border-t border-line bg-surface pb-[env(safe-area-inset-bottom)] lg:hidden"
     >
-      <ul className="grid grid-cols-5">
+      <ul className="grid grid-cols-6">
         {TABS.map(({ href, label, icon: Icon }) => {
           const active = pathname === href || pathname.startsWith(`${href}/`);
           return (
@@ -29,7 +30,7 @@ export function BottomNav({ badges }: { badges: Record<string, string> }) {
               <Link
                 href={href}
                 aria-current={active ? "page" : undefined}
-                className={`relative flex h-[58px] flex-col items-center justify-center gap-[3px] text-[10.5px] font-extrabold ${
+                className={`relative flex h-[58px] flex-col items-center justify-center gap-[3px] text-[10px] font-extrabold ${
                   active ? "text-brand-deep" : "text-muted"
                 }`}
               >

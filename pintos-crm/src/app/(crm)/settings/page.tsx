@@ -1,179 +1,108 @@
 import Link from "next/link";
-import { asc } from "drizzle-orm";
-import { CheckCircle2, CircleAlert, KeyRound } from "lucide-react";
+import { CheckCircle2, ChevronRight, ListChecks, CircleAlert, FileSignature, MessageSquareText, Package, Repeat, ServerCog, Tag, Users, type LucideIcon } from "lucide-react";
 import { requireUser } from "@/lib/auth";
-import { getDb, schema } from "@/lib/db";
-import { getGhlStatus, type CapabilityCheck } from "@/lib/ghl/status";
-import { Card, PageHeader, Pill, SectionLabel } from "@/components/ui";
-import { RecheckButton } from "./recheck-button";
-import { AddStaffForm, StaffActiveToggle } from "./staff-forms";
+import { getGhlStatus } from "@/lib/ghl/status";
+import { getPackages, getPackagesLabel } from "@/lib/packages/settings";
+import { PageHeader } from "@/components/ui";
 
 export const metadata = { title: "Settings" };
 
-const STATE_PILL: Record<CapabilityCheck["state"], { tone: "good" | "warn" | "bad"; text: string }> = {
-  ok: { tone: "good", text: "Connected" },
-  missing_scope: { tone: "warn", text: "Needs permission" },
-  needs_setup: { tone: "warn", text: "Needs setup in GHL" },
-  error: { tone: "bad", text: "Error" },
-};
+function Tile({ href, icon: Icon, title, about }: { href: string; icon: LucideIcon; title: string; about: string }) {
+  return (
+    <Link
+      href={href}
+      className="group flex min-h-[76px] items-center gap-3.5 rounded-2xl border border-line bg-surface p-4 shadow-[var(--shadow-card)] transition-colors hover:border-brand"
+    >
+      <span className="flex size-11 shrink-0 items-center justify-center rounded-xl bg-brand-tint text-brand" aria-hidden>
+        <Icon size={20} strokeWidth={2.2} />
+      </span>
+      <span className="min-w-0 flex-1">
+        <span className="block text-[15px] font-extrabold text-ink">{title}</span>
+        <span className="block text-[12.5px] font-semibold text-muted">{about}</span>
+      </span>
+      <ChevronRight size={18} className="shrink-0 text-faint group-hover:text-brand" aria-hidden />
+    </Link>
+  );
+}
 
-const dateFmt = new Intl.DateTimeFormat("en-US", {
-  month: "short",
-  day: "numeric",
-  hour: "numeric",
-  minute: "2-digit",
-  timeZone: "America/New_York",
-});
+function Group({ title, about, children }: { title: string; about?: string; children: React.ReactNode }) {
+  return (
+    <section className="mb-6">
+      <h2 className="text-[13px] font-extrabold tracking-[0.8px] text-muted uppercase">{title}</h2>
+      {about && <p className="mt-0.5 text-[12.5px] font-semibold text-faint">{about}</p>}
+      <div className="mt-2.5 grid gap-3 md:grid-cols-2">{children}</div>
+    </section>
+  );
+}
 
+/**
+ * Settings home: the business settings everyone may need, in plain groups. The technical
+ * GoHighLevel connection lives on its own admin page (System & connections).
+ */
 export default async function SettingsPage() {
   const me = await requireUser();
-  const [status, staff] = await Promise.all([
-    getGhlStatus(),
-    me.role === "admin"
-      ? getDb().then((db) => db.select().from(schema.staff).orderBy(asc(schema.staff.createdAt)))
-      : Promise.resolve([]),
+  const admin = me.role === "admin";
+  const [packagesLabel, packages, status] = await Promise.all([
+    getPackagesLabel(),
+    getPackages({ activeOnly: true }),
+    admin ? getGhlStatus().catch(() => null) : Promise.resolve(null),
   ]);
-  const missing = status.checks.filter((c) => c.state === "missing_scope");
+  const attention = status ? status.checks.filter((c) => c.state !== "ok").length : 0;
+  const healthy = !!status?.connected && attention === 0;
 
   return (
-    <div className="mx-auto max-w-[1040px] px-4 pt-[26px] pb-11 md:px-7">
-      <PageHeader title="Settings" subtitle="Prices, maintenance plans, the GoHighLevel connection and who can sign in." />
+    <div className="mx-auto max-w-[920px] px-4 pt-[26px] pb-11 md:px-7">
+      <PageHeader title="Settings" subtitle="How Pinto's prices work, what customers see, and who's on the team." />
 
-      <div className="mb-4 grid gap-3.5 sm:grid-cols-2">
-        <Link href="/settings/services" className="rounded-2xl border border-line bg-surface p-5 shadow-[var(--shadow-card)] hover:border-brand">
-          <SectionLabel>Price list</SectionLabel>
-          <div className="mt-1 text-[16px] font-extrabold text-ink">Services &amp; prices →</div>
-          <div className="text-[12.5px] font-semibold text-muted">What each service costs and how it&apos;s measured.</div>
-        </Link>
-        <Link href="/settings/plans" className="rounded-2xl border border-line bg-surface p-5 shadow-[var(--shadow-card)] hover:border-brand">
-          <SectionLabel>Subscriptions</SectionLabel>
-          <div className="mt-1 text-[16px] font-extrabold text-ink">Maintenance plans →</div>
-          <div className="text-[12.5px] font-semibold text-muted">Plan discount, per-visit pricing, frequencies and terms.</div>
-        </Link>
-      </div>
+      <Group title="Prices & offers" about="What you charge and what you offer on estimates.">
+        <Tile href="/settings/services" icon={Tag} title="Services & prices" about="Your price list, and which measurement each service uses." />
+        <Tile href="/settings/plans" icon={Repeat} title="Membership plan" about="Recurring visits: member prices, the join discount and how often." />
+        <Tile
+          href="/settings/packages"
+          icon={Package}
+          title={packagesLabel}
+          about={`${packages.length ? packages.map((p) => p.name).join(", ") : "One-time bundles"}: what's included and the discount.`}
+        />
+      </Group>
 
-      {/* ---- GHL connection ---- */}
-      <Card className="mb-4">
-        <div className="mb-4 flex flex-wrap items-start justify-between gap-3">
-          <div>
-            <SectionLabel>GoHighLevel connection</SectionLabel>
-            {status.connected && status.account ? (
-              <div className="mt-1.5 flex items-center gap-2">
-                <CheckCircle2 size={18} className="text-good" aria-hidden />
-                <span className="text-[17px] font-extrabold text-ink">{status.account.name}</span>
-                <span className="text-[13px] font-semibold text-muted">
-                  {[status.account.city, status.account.state].filter(Boolean).join(", ")} · {status.account.timezone}
-                </span>
-              </div>
-            ) : (
-              <div className="mt-1.5 flex items-center gap-2 text-bad">
-                <CircleAlert size={18} aria-hidden />
-                <span className="text-[15px] font-extrabold">Not connected</span>
-                <span className="text-[13px] font-semibold">{status.error}</span>
-              </div>
-            )}
-          </div>
-          <RecheckButton />
-        </div>
+      <Group title="Customers" about="What customers receive and agree to.">
+        <Tile href="/settings/messages" icon={MessageSquareText} title="Automatic texts" about="Appointment confirmations, on-my-way and the follow-up after a job." />
+        <Tile href="/settings/acceptance" icon={FileSignature} title="Terms & payment" about="The terms they sign online, and how they pay afterwards." />
+      </Group>
 
-        {missing.length > 0 && (
-          <div className="mb-4 rounded-xl border border-warn/30 bg-warn-tint p-3.5 text-[13px] font-semibold text-ink">
-            <div className="mb-1 flex items-center gap-2 font-extrabold text-warn">
-              <KeyRound size={15} aria-hidden /> {missing.length} permission{missing.length > 1 ? "s" : ""} missing on
-              the GHL token
-            </div>
-            In GHL go to <b>Settings → Private Integrations → Pintos CRM → Edit</b>, tick the scopes listed below, save,
-            then press <b>Recheck</b>. The token itself doesn&apos;t change.
-          </div>
-        )}
+      <Group title="Team">
+        <Tile href="/settings/job-steps" icon={ListChecks} title="Job steps" about="What the crew does on every job; the Start job walkthrough uses them." />
+        <Tile href="/team" icon={Users} title="Team & sign-in accounts" about="Your crew, their photos, and who can sign in to the CRM." />
+      </Group>
 
-        <div className="overflow-x-auto">
-          <table className="stack-table w-full min-w-[620px] text-left text-[13px]">
-            <thead>
-              <tr className="border-b border-line-soft text-[11px] font-extrabold tracking-[0.8px] text-muted uppercase">
-                <th className="py-2 pr-3">Area</th>
-                <th className="py-2 pr-3">Status</th>
-                <th className="py-2 pr-3">In GHL now</th>
-                <th className="py-2">Used for</th>
-              </tr>
-            </thead>
-            <tbody>
-              {status.checks.map((c) => (
-                <tr key={c.key} className="border-b border-line-soft align-top last:border-0">
-                  <td data-label="" className="py-2.5 pr-3 font-extrabold text-ink">{c.label}</td>
-                  <td data-label="Status" className="py-2.5 pr-3">
-                    <Pill tone={STATE_PILL[c.state].tone}>{STATE_PILL[c.state].text}</Pill>
-                  </td>
-                  <td data-label="In GHL now" className="py-2.5 pr-3 font-semibold text-ink-2">
-                    {c.state === "ok" ? (
-                      c.detail
-                    ) : c.state === "needs_setup" ? (
-                      <span className="text-warn">{c.detail}</span>
-                    ) : c.state === "missing_scope" ? (
-                      <span>
-                        Tick: <code className="rounded bg-hover px-1 text-[12px]">{c.scopes}</code>
-                      </span>
-                    ) : (
-                      <span className="text-bad">{c.detail}</span>
-                    )}
-                  </td>
-                  <td data-label="Used for" className="py-2.5 font-semibold text-muted">{c.usedFor}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-        <div className="mt-3 text-[11.5px] font-semibold text-faint">
-          Checked {dateFmt.format(new Date(status.checkedAt))} ET. The token stays on the server and is never sent to
-          the browser.
-        </div>
-      </Card>
-
-      {/* ---- Staff logins ---- */}
-      <Card>
-        <SectionLabel>Staff logins</SectionLabel>
-        {me.role !== "admin" ? (
-          <p className="mt-2 text-[13.5px] font-semibold text-ink-2">Only admins can add or remove logins.</p>
-        ) : (
-          <>
-            <div className="mt-3 overflow-x-auto">
-              <table className="stack-table w-full min-w-[560px] text-left text-[13px]">
-                <thead>
-                  <tr className="border-b border-line-soft text-[11px] font-extrabold tracking-[0.8px] text-muted uppercase">
-                    <th className="py-2 pr-3">Name</th>
-                    <th className="py-2 pr-3">Email</th>
-                    <th className="py-2 pr-3">Role</th>
-                    <th className="py-2 pr-3">Last sign-in</th>
-                    <th className="py-2" />
-                  </tr>
-                </thead>
-                <tbody>
-                  {staff.map((s) => (
-                    <tr key={s.id} className="border-b border-line-soft last:border-0">
-                      <td data-label="" className="py-2.5 pr-3 font-extrabold text-ink">
-                        {s.name} {s.id === me.id && <span className="font-semibold text-muted">(you)</span>}
-                      </td>
-                      <td data-label="Email" className="py-2.5 pr-3 font-semibold text-ink-2">{s.email}</td>
-                      <td data-label="Role" className="py-2.5 pr-3 font-semibold text-ink-2 capitalize">{s.role}</td>
-                      <td data-label="Last sign-in" className="py-2.5 pr-3 font-semibold text-muted">
-                        {s.lastLoginAt ? dateFmt.format(s.lastLoginAt) : "Never"}
-                      </td>
-                      <td data-label="" className="py-2.5 text-right">
-                        {s.id !== me.id && <StaffActiveToggle id={s.id} active={s.active} />}
-                        {!s.active && <Pill tone="neutral">Off</Pill>}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-            <div className="mt-5 border-t border-line-soft pt-4">
-              <div className="mb-3 text-[14px] font-extrabold text-ink">Add a login</div>
-              <AddStaffForm />
-            </div>
-          </>
-        )}
-      </Card>
+      {admin && (
+        <section className="rounded-2xl border border-dashed border-line-field bg-surface-soft p-4">
+          <h2 className="text-[13px] font-extrabold tracking-[0.8px] text-muted uppercase">Admin &amp; tech support</h2>
+          <p className="mt-0.5 mb-3 text-[12.5px] font-semibold text-faint">Only admins see this. Staff don&apos;t need it for everyday work.</p>
+          <Link
+            href="/settings/system"
+            className="group flex min-h-[76px] items-center gap-3.5 rounded-2xl border border-line bg-surface p-4 transition-colors hover:border-brand"
+          >
+            <span className="flex size-11 shrink-0 items-center justify-center rounded-xl bg-field text-ink-2" aria-hidden>
+              <ServerCog size={20} strokeWidth={2.2} />
+            </span>
+            <span className="min-w-0 flex-1">
+              <span className="block text-[15px] font-extrabold text-ink">System &amp; connections</span>
+              <span className={`mt-0.5 flex items-center gap-1.5 text-[12.5px] font-bold ${healthy ? "text-good" : "text-warn"}`}>
+                {healthy ? <CheckCircle2 size={14} aria-hidden /> : <CircleAlert size={14} aria-hidden />}
+                {!status
+                  ? "Couldn't check the GoHighLevel connection"
+                  : !status.connected
+                    ? "GoHighLevel is not connected"
+                    : healthy
+                      ? `Connected to GoHighLevel (${status.account?.name ?? "account"}), all good`
+                      : `Connected · ${attention} thing${attention === 1 ? "" : "s"} need${attention === 1 ? "s" : ""} attention`}
+              </span>
+            </span>
+            <ChevronRight size={18} className="shrink-0 text-faint group-hover:text-brand" aria-hidden />
+          </Link>
+        </section>
+      )}
     </div>
   );
 }

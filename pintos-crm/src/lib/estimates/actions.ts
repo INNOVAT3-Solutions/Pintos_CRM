@@ -13,7 +13,12 @@ import { addNote } from "@/lib/ghl/api";
 import { money } from "@/lib/format";
 import { customerLink, measurePrefill, moveDealForEstimate, type MeasurePrefill } from "./server";
 import { getPlanSettings, termsFrom } from "./settings";
-import { frequencyLabel, subtotal, totals } from "./pricing";
+import { getPackages, getPackagesLabel } from "@/lib/packages/settings";
+import { offerItems, snapshotOf } from "@/lib/packages/types";
+import { listServices } from "./settings";
+import type { PackageOffer } from "@/lib/db/schema";
+import { subtotal, totals } from "./pricing";
+import { claimPhotos, markPhotosSent, ownPhotoIds } from "@/lib/photos/server";
 
 export type { MeasurePrefill };
 
@@ -41,6 +46,7 @@ const lineSchema = z.object({
   unitPrice: z.number().min(0).max(1_000_000),
   minPrice: z.number().min(0).max(1_000_000),
   description: z.string().max(500),
+  optional: z.boolean().optional(),
 });
 const planItemSchema = z.object({
   serviceId: z.string().uuid().nullable(),
@@ -60,6 +66,18 @@ const saveSchema = z.object({
   planOffered: z.boolean(),
   planItems: z.array(planItemSchema).max(20),
   notes: z.string().max(4000),
+  /** Property options this estimate was built from. */
+  optionIds: z.array(z.string().uuid()).max(40).optional(),
+  /** Photos of the work areas to show, in order. */
+  photoIds: z.array(z.string().uuid()).max(80).optional(),
+  /** Offer the packages (one-time bundles): quantities/prices per service at this property, and which one is recommended. */
+  packageChoice: z
+    .object({
+      recommendedId: z.string().max(40).nullable(),
+      prices: z.array(z.object({ serviceId: z.string().uuid(), qty: z.number().min(0).max(10_000_000), unitPrice: z.number().min(0).max(1_000_000) })).max(60),
+    })
+    .nullable()
+    .optional(),
 });
 
 export type SaveEstimateInput = z.infer<typeof saveSchema>;
@@ -69,16 +87,48 @@ export async function saveEstimate(input: SaveEstimateInput): Promise<EstimateRe
   const parsed = saveSchema.safeParse(input);
   if (!parsed.success) return { error: parsed.error.issues[0]?.message ?? "Check the estimate." };
   const v = parsed.data;
-  if (v.planOffered && !v.planItems.length) return { error: "Add at least one service to the plan, or turn the plan off." };
+  const choosing = !!v.packageChoice;
+  if (v.lines.every((l) => l.optional)) return { error: "Add at least one service to today's work. Extras are only added if the customer picks them." };
+  if (v.planOffered && !v.planItems.length) return { error: "Add at least one service to the membership, or turn it off." };
 
   const db = await getDb();
   const [contact] = await db.select({ id: schema.ghlContacts.id }).from(schema.ghlContacts).where(eq(schema.ghlContacts.id, v.contactId));
   if (!contact) return { error: "That customer isn't in GHL anymore. Pick them again." };
 
   const settingsNow = await getPlanSettings();
+  // Packages are rebuilt here from Settings (so discounts can't be set from the browser), priced with Nick's quantities.
+  let packageOffers: PackageOffer[] = [];
+  if (choosing) {
+    const [pkgs, services] = await Promise.all([getPackages({ activeOnly: true }), listServices()]);
+    const given = new Map(v.packageChoice!.prices.map((p) => [p.serviceId, p]));
+    const byId = new Map(services.map((s) => [s.id, s]));
+    packageOffers = pkgs
+      .map((p) => ({
+        package: snapshotOf(p),
+        recommended: p.id === v.packageChoice!.recommendedId,
+        items: offerItems(p, (id) => {
+          const s = byId.get(id);
+          if (!s || !s.active) return null;
+          const g = given.get(id);
+          const qty = s.unit === "flat" ? 1 : (g?.qty ?? 0);
+          // No size for this house: left out rather than offered at $0.
+          if (!(qty > 0)) return null;
+          return { serviceId: s.id, name: s.name, unit: s.unit, qty, unitPrice: g?.unitPrice ?? s.price, minPrice: s.minPrice };
+        }),
+      }))
+      .filter((o) => o.items.length);
+    if (!packageOffers.length) {
+      const label = await getPackagesLabel();
+      return {
+        error: pkgs.every((p) => !p.items.length)
+          ? `The ${label.toLowerCase()} don't have any services in them yet. Choose what each one includes in Settings → ${label}.`
+          : "None of the packages' services has a size at this house yet. Measure them or add them to today's service.",
+      };
+    }
+  }
   // Only frequencies the business currently offers.
-  if (v.planItems.some((i) => !settingsNow.frequencies.includes(i.frequency))) {
-    return { error: "One of the plan frequencies isn't offered anymore (Settings → Maintenance plans)." };
+  if (v.planOffered && v.planItems.some((i) => !settingsNow.frequencies.includes(i.frequency))) {
+    return { error: "One of the membership visit frequencies isn't offered anymore (Settings → Maintenance plans)." };
   }
   const values = {
     contactId: v.contactId,
@@ -86,9 +136,11 @@ export async function saveEstimate(input: SaveEstimateInput): Promise<EstimateRe
     lines: v.lines,
     planOffered: v.planOffered,
     planItems: v.planOffered ? v.planItems : [],
+    packageOffers,
     terms: termsFrom(settingsNow),
     notes: v.notes,
-    validDays: settingsNow.validDays,
+    optionIds: v.optionIds ?? [],
+    photoIds: await ownPhotoIds(v.contactId, v.photoIds ?? []),
     updatedAt: new Date(),
   };
 
@@ -98,9 +150,15 @@ export async function saveEstimate(input: SaveEstimateInput): Promise<EstimateRe
     if (cur.status === "accepted" || cur.status === "declined") {
       return { error: `This estimate was already ${cur.status} by the customer and can't be changed. Start a new one.` };
     }
-    // Once sent, the customer's offer keeps the plan terms it went out with.
-    const keepTerms = cur.status === "draft" ? {} : { terms: cur.terms, validDays: cur.validDays };
+    // Once sent, the customer's offer keeps the membership terms it went out with.
+    const keepTerms =
+      cur.status === "draft"
+        ? { optionIds: cur.optionIds.length ? cur.optionIds : values.optionIds }
+        : { terms: { ...cur.terms, package: null }, optionIds: cur.optionIds.length ? cur.optionIds : values.optionIds };
     await db.update(schema.estimates).set({ ...values, ...keepTerms }).where(eq(schema.estimates.id, v.id));
+    await claimPhotos(v.id, values.photoIds);
+    // Already sent: the customer's page shows these photos now, so they're kept for good.
+    if (cur.status !== "draft") await markPhotosSent(values.photoIds);
     revalidatePath(`/estimates/${v.id}`);
     return { ok: cur.status === "draft" ? "Draft saved." : "Saved — the customer's page now shows these changes.", id: v.id };
   }
@@ -118,6 +176,7 @@ export async function saveEstimate(input: SaveEstimateInput): Promise<EstimateRe
           createdByName: user.name,
         })
         .returning({ id: schema.estimates.id, number: schema.estimates.number });
+      await claimPhotos(row.id, values.photoIds);
       revalidatePath("/estimates");
       return { ok: "Draft saved.", id: row.id, number: row.number };
     } catch (e) {
@@ -148,6 +207,7 @@ export async function sendEstimate(id: string): Promise<EstimateResult> {
     .update(schema.estimates)
     .set({ status: est.status === "draft" ? "sent" : est.status, sentAt: est.sentAt ?? new Date(), updatedAt: new Date() })
     .where(eq(schema.estimates.id, id));
+  await markPhotosSent(est.photoIds);
 
   // GHL: deal → Estimate Sent, value = one-time price. Problems are reported but don't block sending.
   const problems: string[] = [];
@@ -161,9 +221,11 @@ export async function sendEstimate(id: string): Promise<EstimateResult> {
   }
   try {
     const t = totals(est.lines, est.planOffered ? est.planItems.filter((i) => !i.optional) : null, est.terms);
-    const planLine = est.planOffered && t.plan
-      ? `\nPlan offered: ${money(t.plan.billingAmount)} ${frequencyLabel(est.planItems[0]?.frequency ?? "quarterly").toLowerCase()} billing; ${t.discountPct}% off today if they join.`
-      : "";
+    const planLine =
+      (est.packageOffers.length ? `\nPackages offered: ${est.packageOffers.map((o) => `${o.package.name} (${o.package.discountPct}% off)`).join(", ")}.` : "") +
+      (est.planOffered && t.plan
+        ? `\nMembership offered: ${money(t.plan.billingAmount)} every ${t.plan.billingMonths} month${t.plan.billingMonths > 1 ? "s" : ""}; ${t.discountPct}% off today if they join.`
+        : "");
     await addNote(
       contact.id,
       `Estimate #${est.number} sent — ${money(oneTime)} one-time.${planLine}\nCustomer's page: ${link}\n\n— ${user.name} (Pintos CRM)`,

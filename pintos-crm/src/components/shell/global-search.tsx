@@ -77,7 +77,7 @@ export function GlobalSearch({ autoFocus = false, onDone }: { autoFocus?: boolea
             onDone?.();
           }
         }}
-        className="h-10 w-full rounded-full border border-line-field bg-field pr-3 pl-[34px] text-[12.5px] font-semibold md:h-auto md:py-2"
+        className="h-10 w-full rounded-full border border-line-field bg-field pr-3 pl-[34px] text-[12.5px] font-semibold pointer-fine:h-auto pointer-fine:py-2"
       />
       {open && hits.length > 0 && (
         <ul

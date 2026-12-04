@@ -127,7 +127,7 @@ export async function createAppointment(a: AppointmentInput): Promise<{ id: stri
 export async function updateAppointment(
   id: string,
   patch: Partial<Pick<AppointmentInput, "start" | "end" | "title" | "assignedUserId" | "address" | "calendarId">> & {
-    status?: "confirmed" | "showed" | "noshow" | "cancelled";
+    status?: "new" | "confirmed" | "showed" | "noshow" | "cancelled";
   },
 ): Promise<void> {
   await ghl(`/calendars/events/appointments/${id}`, {

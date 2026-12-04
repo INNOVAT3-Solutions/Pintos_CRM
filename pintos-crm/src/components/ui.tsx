@@ -35,7 +35,7 @@ export function Button({ variant = "primary", className, ...rest }: ButtonProps)
     <button
       {...rest}
       className={cx(
-        "inline-flex min-h-11 cursor-pointer items-center justify-center gap-2 rounded-[10px] px-4 py-[9px] text-[14px] font-extrabold transition md:min-h-0 md:text-[13px] disabled:cursor-not-allowed disabled:opacity-60",
+        "inline-flex min-h-11 cursor-pointer items-center justify-center gap-2 rounded-[10px] px-4 py-[9px] text-[14px] font-extrabold transition pointer-fine:min-h-0 md:text-[13px] disabled:cursor-not-allowed disabled:opacity-60",
         variant === "primary" &&
           "bg-gradient-to-b from-brand-hi to-brand text-white shadow-[var(--shadow-brand)] hover:brightness-105",
         variant === "secondary" && "border border-line-field bg-surface text-ink hover:bg-hover",

@@ -8,13 +8,16 @@ import { customerViewProps } from "@/lib/estimates/customer-view";
 import { EstimateDocument } from "@/components/estimate-document";
 import { PrintButton } from "@/components/print-button";
 import { CustomerEstimate } from "../../../../e/[token]/customer-estimate";
+import { CustomerPageShell } from "@/components/customer-page-shell";
+import { DevicePreview } from "@/components/device-preview";
 
 export const metadata = { title: "Estimate preview" };
 
 /**
  * Staff preview of what the customer receives — works for drafts too.
  *   ?view=pdf  (default) the printable estimate document
- *   ?view=page the customer's online page (Accept/Decline disabled)
+ *   ?view=page the customer's online page (Accept/Decline disabled), in a phone or computer frame
+ *   ?view=frame that page on its own, exactly as the customer gets it (what the frame loads)
  */
 export default async function EstimatePreview({
   params,
@@ -31,6 +34,14 @@ export default async function EstimatePreview({
   const [est] = await db.select().from(schema.estimates).where(eq(schema.estimates.id, id));
   if (!est) notFound();
   const showPage = view === "page";
+
+  if (view === "frame") {
+    return (
+      <CustomerPageShell footer={false}>
+        <CustomerEstimate {...await customerViewProps(est)} preview />
+      </CustomerPageShell>
+    );
+  }
 
   const tab = (active: boolean) =>
     `rounded-full px-3.5 py-1.5 text-[12.5px] font-extrabold ${active ? "bg-ink text-white" : "text-ink-2 hover:bg-hover"}`;
@@ -58,11 +69,12 @@ export default async function EstimatePreview({
       </div>
 
       {showPage ? (
-        <div className="px-4 py-6">
-          <div className="mx-auto max-w-[460px] overflow-hidden rounded-[28px] border-[6px] border-ink bg-canvas px-4 py-5 shadow-[0_20px_60px_rgba(16,42,67,0.25)]">
-            <div className="mb-3 text-center text-[11px] font-extrabold tracking-[1px] text-muted">WHAT THE CUSTOMER SEES ON THEIR PHONE</div>
-            <CustomerEstimate {...await customerViewProps(est)} preview />
-          </div>
+        <div className="mx-auto max-w-[1100px] px-4 py-6">
+          <DevicePreview
+            src={`/estimates/${est.id}/preview?view=frame`}
+            title={`Estimate #${est.number} as the customer sees it`}
+            caption="What the customer sees. Accept and Decline are turned off here."
+          />
         </div>
       ) : (
         <div className="px-4 py-6 print:p-0">

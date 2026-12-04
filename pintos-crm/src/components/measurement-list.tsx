@@ -1,5 +1,6 @@
 import type { Measurement } from "@/lib/db/schema";
 import { areaTitle } from "@/lib/measure/areas";
+import { fmtQty } from "@/lib/measure/calc";
 import { fmtDateTime } from "@/lib/format";
 import { Card, Pill } from "@/components/ui";
 
@@ -19,7 +20,7 @@ export function MeasurementList({ title, rows, action }: { title: string; rows: 
             <li key={m.id} className="border-b border-line-soft py-2.5 last:border-0">
               <div className="flex items-baseline justify-between gap-2">
                 <span className="text-[13px] font-extrabold text-ink">{areaTitle(m)}</span>
-                <span className="text-[13px] font-extrabold whitespace-nowrap text-brand">{m.sqft.toLocaleString("en-US")} sq ft</span>
+                <span className="text-[13px] font-extrabold whitespace-nowrap text-brand">{fmtQty(m.surface, m.sqft)}</span>
               </div>
               <div className="text-[11.5px] font-semibold text-ink-2">{m.method}</div>
               <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] font-bold text-faint">

@@ -7,6 +7,7 @@ import { requireUser } from "@/lib/auth";
 import { getDb, schema } from "@/lib/db";
 import { GhlError } from "@/lib/ghl/client";
 import { sendSms } from "@/lib/ghl/conversations";
+import { ensureContact } from "@/lib/sync";
 
 export interface MessageResult {
   ok?: string;
@@ -15,7 +16,7 @@ export interface MessageResult {
 
 const input = z.object({
   contactId: z.string().min(5),
-  text: z.string().trim().min(2, "Write a message first.").max(1500, "That's too long for a text (1,500 characters max)."),
+  text: z.string().trim().min(1, "Write a message first.").max(1500, "That's too long for a text (1,500 characters max)."),
   /** Optional job the text is about, for the activity log. */
   jobNumber: z.number().int().optional(),
 });
@@ -27,6 +28,7 @@ export async function sendText(raw: z.infer<typeof input>): Promise<MessageResul
   if (!parsed.success) return { error: parsed.error.issues[0]?.message };
   const { contactId, text, jobNumber } = parsed.data;
 
+  await ensureContact(contactId).catch(() => false);
   const db = await getDb();
   const [c] = await db.select().from(schema.ghlContacts).where(eq(schema.ghlContacts.id, contactId));
   if (!c) return { error: "That customer isn't in GHL anymore." };

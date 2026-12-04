@@ -82,8 +82,10 @@ export async function getSchedule(q: ScheduleQuery): Promise<ScheduleData> {
   let calendars: Awaited<ReturnType<typeof listCalendars>> = [];
   let error: string | null = null;
   try {
-    calendars = await listCalendars();
-    events = await listEvents(new Date(easternIso(from, "00:00")), new Date(easternIso(to, "00:00")));
+    [calendars, events] = await Promise.all([
+      listCalendars(),
+      listEvents(new Date(easternIso(from, "00:00")), new Date(easternIso(to, "00:00"))),
+    ]);
   } catch (e) {
     error = e instanceof Error ? e.message : String(e);
   }

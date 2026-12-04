@@ -6,6 +6,7 @@ import {
   Filter,
   LayoutGrid,
   MapPin,
+  MessageSquare,
   SlidersHorizontal,
   UserPlus,
   Users,
@@ -24,6 +25,7 @@ export const NAV_GROUPS: { label: string; items: NavItem[] }[] = [
     items: [
       { href: "/dashboard", label: "Dashboard", icon: LayoutGrid },
       { href: "/pipeline", label: "Pipeline", icon: Filter },
+      { href: "/messages", label: "Messages", icon: MessageSquare },
       { href: "/calendar", label: "Calendar", icon: CalendarDays },
     ],
   },
