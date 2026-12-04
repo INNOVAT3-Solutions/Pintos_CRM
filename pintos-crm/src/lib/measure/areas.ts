@@ -1,7 +1,7 @@
 import type { Measurement, Surface } from "@/lib/db/schema";
 import { SURFACE_LABEL } from "./calc";
 
-const SURFACE_ORDER: Surface[] = ["roof", "house", "driveway", "patio", "walkway", "other"];
+const SURFACE_ORDER: Surface[] = ["roof", "house", "driveway", "patio", "walkway", "windows", "length", "count", "other"];
 
 /**
  * The current measurement of each named area. Rows must be newest first:
@@ -23,5 +23,6 @@ export function currentAreas<T extends Pick<Measurement, "surface" | "label">>(r
 /** "Back patio (patio / pool deck)" or just "Driveway". */
 export function areaTitle(m: Pick<Measurement, "surface" | "label">): string {
   const name = m.label?.trim();
+  if (name && (m.surface === "length" || m.surface === "count")) return name;
   return name ? `${name} (${SURFACE_LABEL[m.surface].toLowerCase()})` : SURFACE_LABEL[m.surface];
 }

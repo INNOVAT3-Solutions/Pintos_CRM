@@ -1,7 +1,7 @@
-import Image from "next/image";
 import { eq } from "drizzle-orm";
 import { getDb, schema } from "@/lib/db";
 import { customerViewProps } from "@/lib/estimates/customer-view";
+import { CustomerPageShell } from "@/components/customer-page-shell";
 import { CustomerEstimate } from "./customer-estimate";
 
 export const dynamic = "force-dynamic";
@@ -14,17 +14,7 @@ export default async function PublicEstimatePage({ params }: { params: Promise<{
     ? await db.select().from(schema.estimates).where(eq(schema.estimates.publicToken, token))
     : [];
 
-  const shell = (children: React.ReactNode) => (
-    <main className="min-h-dvh bg-canvas px-4 py-6 sm:py-10">
-      <div className="mx-auto max-w-[720px]">
-        <div className="mb-5 flex justify-center">
-          <Image src="/logo.png" alt="Pinto's Pressure Washing" width={140} height={93} priority style={{ width: "auto", height: "auto" }} />
-        </div>
-        {children}
-        <p className="mt-6 text-center text-[12px] font-semibold text-muted">Questions? Just reply to the message this link came in, or give us a call.</p>
-      </div>
-    </main>
-  );
+  const shell = (children: React.ReactNode) => <CustomerPageShell>{children}</CustomerPageShell>;
 
   if (!est || est.status === "draft") {
     return shell(
@@ -40,5 +30,9 @@ export default async function PublicEstimatePage({ params }: { params: Promise<{
     await db.update(schema.estimates).set({ status: "viewed", viewedAt: new Date() }).where(eq(schema.estimates.id, est.id));
   }
 
-  return shell(<CustomerEstimate {...(await customerViewProps({ ...est, status: est.status === "sent" ? "viewed" : est.status }))} />);
+  return (
+    <CustomerPageShell footer={false}>
+      <CustomerEstimate {...(await customerViewProps({ ...est, status: est.status === "sent" ? "viewed" : est.status }))} />
+    </CustomerPageShell>
+  );
 }

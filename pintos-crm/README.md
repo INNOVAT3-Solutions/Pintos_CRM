@@ -13,7 +13,7 @@ npm install
 npm run dev      # http://localhost:3100
 ```
 
-On first visit you create the owner (admin) account. Admins add everyone else in **Settings → Staff logins**.
+On first visit you create the owner (admin) account. Admins add everyone else on the **Team** page (Sign-in accounts).
 
 ## Settings (`../.env`, linked as `.env.local`)
 
@@ -25,7 +25,7 @@ On first visit you create the owner (admin) account. Admins add everyone else in
 | `SESSION_SECRET` | Signs login sessions. Changing it signs everyone out. |
 | `DATABASE_URL` | Postgres connection string. Leave empty locally (an embedded database in `.data/` is used); required on Vercel. |
 
-**Settings → GoHighLevel connection** shows, live, which parts of GHL the token can reach and which permissions are missing.
+**Settings → System & connections** (admins only) shows, live, which parts of GHL the token can reach and which permissions are missing.
 
 ## How it's built
 

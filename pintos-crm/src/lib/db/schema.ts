@@ -1,5 +1,6 @@
 import {
   boolean,
+  customType,
   doublePrecision,
   index,
   integer,
@@ -11,6 +12,8 @@ import {
   uniqueIndex,
   uuid,
 } from "drizzle-orm/pg-core";
+import { sql } from "drizzle-orm";
+import type { PhotoArea } from "@/lib/photos/areas";
 
 const tz = (name: string) => timestamp(name, { withTimezone: true });
 
@@ -171,7 +174,12 @@ export type Activity = typeof activity.$inferSelect;
  * contact fields); `ghlSyncedAt`/`ghlError` say whether that worked.
  * ------------------------------------------------------------------------- */
 
-export type Surface = "roof" | "house" | "driveway" | "patio" | "walkway" | "other";
+/**
+ * "windows" and "count" are counts, "length" is in feet (a line drawn on the map):
+ * their row's `sqft` holds that number. "length" and "count" are named by `label`
+ * (e.g. "Fence", "Gutters", "Solar panels").
+ */
+export type Surface = "roof" | "house" | "driveway" | "patio" | "walkway" | "windows" | "length" | "count" | "other";
 export interface LatLng {
   lat: number;
   lng: number;
@@ -259,6 +267,11 @@ export interface EstimateLine {
   unitPrice: number;
   minPrice: number;
   description: string;
+  /**
+   * An extra the customer can add from their estimate page (unticked by default).
+   * Not in any total until picked; accepting keeps only the picked ones, as normal lines.
+   */
+  optional?: boolean;
 }
 
 export interface PlanItem {
@@ -285,6 +298,29 @@ export interface PlanTerms {
   minPerBilling: number;
   commitmentMonths: number;
   frequencies: Frequency[];
+  /** Old estimates only: plans used to be tied to a package. Packages are now one-time bundles (see PackageOffer). */
+  package?: PlanPackageSnapshot | null;
+}
+
+/**
+ * One package (a one-time bundle of services at a discount) priced for this
+ * property, so the homeowner can compare and pick. Not recurring: the
+ * membership plan is the recurring part.
+ */
+export interface PackageOffer {
+  package: PlanPackageSnapshot;
+  /** Included services, priced for this house at their standard price (the discount is applied in pricing). */
+  items: EstimateLine[];
+  /** Highlighted as Nick's recommendation. */
+  recommended: boolean;
+}
+
+export interface PlanPackageSnapshot {
+  id: string;
+  name: string;
+  discountPct: number;
+  features: string[];
+  tagline?: string;
 }
 
 export interface EstimateChoice {
@@ -296,6 +332,15 @@ export interface EstimateChoice {
   planAnnual: number;
   billingMonths: number;
   billingAmount: number;
+  /** Package they picked, if any. */
+  packageName?: string | null;
+  /** % off each accepted line (same order as the estimate's lines), when a package was picked. */
+  lineDiscounts?: number[];
+  /** Finger signature drawn on the estimate page (PNG data URL). */
+  signature?: string;
+  /** When they ticked "I agree" to the terms & conditions (ISO), and which version of the terms. */
+  termsAcceptedAt?: string;
+  termsVersion?: string | null;
 }
 
 export const estimates = pgTable(
@@ -325,9 +370,23 @@ export const estimates = pgTable(
     decidedAt: tz("decided_at"),
     ghlEstimateId: text("ghl_estimate_id"),
     ghlScheduleId: text("ghl_schedule_id"),
+    /** GHL invoice for today's job, paid online by card through GHL's Stripe connection. */
+    ghlInvoiceId: text("ghl_invoice_id"),
+    /** GHL's pay page for that invoice. */
+    payUrl: text("pay_url"),
+    /** When GHL reported the invoice paid. */
+    paidAt: tz("paid_at"),
+    /** "test" when the invoice was made in Stripe test mode (no real money). */
+    payMode: text("pay_mode"),
     opportunityId: text("opportunity_id"),
     /** Problems writing the accepted estimate to GHL (shown to staff). */
     ghlError: text("ghl_error"),
+    /** Property options (walkthrough) this estimate was built from; marked accepted when it is. */
+    optionIds: jsonb("option_ids").$type<string[]>().notNull().default([]),
+    /** Packages (one-time bundles) the homeowner can pick from. On accept, the picked one's services join today's lines. */
+    packageOffers: jsonb("package_offers").$type<PackageOffer[]>().notNull().default([]),
+    /** Photos of the work areas shown on this estimate, in the order Nick added them. */
+    photoIds: jsonb("photo_ids").$type<string[]>().notNull().default([]),
   },
   (t) => [
     uniqueIndex("estimates_number_idx").on(t.number),
@@ -380,14 +439,26 @@ export const jobs = pgTable(
     notes: text("notes").notNull().default(""),
     /** Plan visits: which visit in the plan year (1, 2, …) and the plan's billing cadence. */
     planVisit: jsonb("plan_visit").$type<PlanVisitInfo>(),
+    /** "Start job" tapped — with completedAt ("End job") this times the visit. */
+    startedAt: tz("started_at"),
     completedAt: tz("completed_at"),
     completedBy: text("completed_by"),
     createdAt: tz("created_at").notNull().defaultNow(),
     updatedAt: tz("updated_at").notNull().defaultNow(),
     ghlError: text("ghl_error"),
+    /** Appointment confirmation: secret link token, when we asked, when/how the customer confirmed. */
+    confirmToken: text("confirm_token"),
+    confirmRequestedAt: tz("confirm_requested_at"),
+    confirmedAt: tz("confirmed_at"),
+    confirmedVia: text("confirmed_via").$type<"link" | "sms" | "staff">(),
+    /** Before & after page sent when the job is done: its secret link token, and when the text went out. */
+    doneToken: text("done_token"),
+    doneSentAt: tz("done_sent_at"),
   },
   (t) => [
     uniqueIndex("jobs_number_idx").on(t.number),
+    uniqueIndex("jobs_confirm_token_idx").on(t.confirmToken),
+    uniqueIndex("jobs_done_token_idx").on(t.doneToken),
     index("jobs_contact_idx").on(t.contactId),
     index("jobs_status_idx").on(t.status, t.scheduledStart),
   ],
@@ -421,6 +492,10 @@ export const expenses = pgTable(
     category: text("category").$type<ExpenseCategory>().notNull(),
     amount: doublePrecision("amount").notNull(),
     jobId: uuid("job_id").references(() => jobs.id, { onDelete: "set null" }),
+    /** How much was used, e.g. 5 (gallons of chemical or gas) — optional. */
+    quantity: doublePrecision("quantity"),
+    /** Unit for quantity, e.g. "gal". */
+    unit: text("unit"),
     notes: text("notes").notNull().default(""),
     staffId: uuid("staff_id").references(() => staff.id),
     staffName: text("staff_name").notNull(),
@@ -430,3 +505,164 @@ export const expenses = pgTable(
 );
 
 export type Expense = typeof expenses.$inferSelect;
+
+/* ------------------------------------------------------------------------- *
+ * Property options: services priced on a walkthrough (or offered on an
+ * estimate) that the customer hasn't bought yet. Kept on the house profile so
+ * they can be offered again — at the door after a job, or as a follow-up
+ * estimate at a Care Plan discount.
+ * ------------------------------------------------------------------------- */
+
+/** open = not offered yet · offered = quoted, no answer · declined · accepted · dismissed = hidden */
+export type OptionStatus = "open" | "offered" | "declined" | "accepted" | "dismissed";
+
+export const propertyOptions = pgTable(
+  "property_options",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    contactId: text("contact_id").notNull(),
+    address: text("address"),
+    serviceId: uuid("service_id").references(() => services.id, { onDelete: "set null" }),
+    name: text("name").notNull(),
+    unit: text("unit").$type<PriceUnit>().notNull(),
+    qty: doublePrecision("qty").notNull().default(0),
+    unitPrice: doublePrecision("unit_price").notNull().default(0),
+    minPrice: doublePrecision("min_price").notNull().default(0),
+    note: text("note").notNull().default(""),
+    status: text("status").$type<OptionStatus>().notNull().default("open"),
+    /** walkthrough = added on site · estimate = left over from a declined estimate */
+    source: text("source").$type<"walkthrough" | "estimate">().notNull().default("walkthrough"),
+    estimateId: uuid("estimate_id").references(() => estimates.id, { onDelete: "set null" }),
+    staffName: text("staff_name").notNull(),
+    createdAt: tz("created_at").notNull().defaultNow(),
+    updatedAt: tz("updated_at").notNull().defaultNow(),
+  },
+  (t) => [index("property_options_contact_idx").on(t.contactId, t.createdAt)],
+);
+
+export type PropertyOption = typeof propertyOptions.$inferSelect;
+
+/* ------------------------------------------------------------------------- *
+ * Texts the CRM sends later on its own (e.g. the follow-up 24 h after a job).
+ * A scheduled job picks up due rows; each row is claimed before sending so a
+ * text can never go out twice.
+ * ------------------------------------------------------------------------- */
+
+export type ScheduledStatus = "pending" | "sending" | "sent" | "failed" | "cancelled";
+
+export const scheduledMessages = pgTable(
+  "scheduled_messages",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    contactId: text("contact_id").notNull(),
+    jobId: uuid("job_id").references(() => jobs.id, { onDelete: "cascade" }),
+    /** e.g. post_job_followup */
+    kind: text("kind").notNull(),
+    sendAt: tz("send_at").notNull(),
+    text: text("text").notNull(),
+    status: text("status").$type<ScheduledStatus>().notNull().default("pending"),
+    error: text("error"),
+    sentAt: tz("sent_at"),
+    createdBy: text("created_by").notNull(),
+    createdAt: tz("created_at").notNull().defaultNow(),
+  },
+  (t) => [index("scheduled_messages_due_idx").on(t.status, t.sendAt), uniqueIndex("scheduled_messages_job_kind_idx").on(t.jobId, t.kind)],
+);
+
+export type ScheduledMessage = typeof scheduledMessages.$inferSelect;
+
+/**
+ * How a crew member appears to customers (confirmation page and texts), keyed
+ * by GHL user id since appointments are assigned to GHL users. The photo is a
+ * small JPEG (resized in the browser), served publicly at /api/public/team-photo/<id>.
+ */
+export const teamProfiles = pgTable("team_profiles", {
+  ghlUserId: text("ghl_user_id").primaryKey(),
+  displayName: text("display_name"),
+  photo: text("photo"),
+  photoUpdatedAt: tz("photo_updated_at"),
+  updatedAt: tz("updated_at").notNull().defaultNow(),
+});
+export type TeamProfile = typeof teamProfiles.$inferSelect;
+
+/* ------------------------------------------------------------------------- *
+ * Photos of the areas to clean, taken on the walkthrough. They belong to the
+ * house (contact) and to the estimate they were taken for, and an estimate
+ * lists the ones it shows. A photo that was ever sent to the customer is kept
+ * for good, so the house's file shows what each estimate went out with.
+ * ------------------------------------------------------------------------- */
+
+const bytea = customType<{ data: Buffer; driverData: Buffer | Uint8Array }>({
+  dataType: () => "bytea",
+  fromDriver: (v) => (Buffer.isBuffer(v) ? v : Buffer.from(v)),
+});
+
+export type { PhotoArea };
+
+export const photos = pgTable(
+  "photos",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    contactId: text("contact_id").notNull(),
+    /** The estimate it was taken for (null until that estimate is first saved). */
+    estimateId: uuid("estimate_id").references(() => estimates.id, { onDelete: "set null" }),
+    /** A photo taken on the job (before the work, or after it when it's done). */
+    jobId: uuid("job_id").references(() => jobs.id, { onDelete: "set null" }),
+    /** On a job photo: "before" (taken on arrival) or "after". Null on a job photo means after (older rows). */
+    stage: text("stage").$type<"before" | "after">(),
+    area: text("area").$type<PhotoArea>().notNull(),
+    caption: text("caption").notNull().default(""),
+    /** JPEG, longest side ≤ 1280 px (resized on the phone). */
+    data: bytea("data").notNull(),
+    /** JPEG thumbnail, longest side ≤ 480 px. */
+    thumb: bytea("thumb").notNull(),
+    width: integer("width").notNull(),
+    height: integer("height").notNull(),
+    bytes: integer("bytes").notNull(),
+    /** First time an estimate showing it was sent: from then on it can't be deleted. */
+    sentAt: tz("sent_at"),
+    createdById: uuid("created_by_id").references(() => staff.id, { onDelete: "set null" }),
+    createdByName: text("created_by_name").notNull(),
+    createdAt: tz("created_at").notNull().defaultNow(),
+  },
+  (t) => [index("photos_contact_idx").on(t.contactId, t.createdAt), index("photos_estimate_idx").on(t.estimateId), index("photos_job_idx").on(t.jobId)],
+);
+
+export type Photo = typeof photos.$inferSelect;
+
+/* ------------------------------------------------------------------------- *
+ * Job sections: the crew times the work one part of the house at a time
+ * ("Roof wash · Back"). The clock runs only while a section is being worked,
+ * so a property builds an honest record of how long each service takes there,
+ * used to schedule the next visit.
+ * ------------------------------------------------------------------------- */
+
+export const jobSections = pgTable(
+  "job_sections",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    jobId: uuid("job_id")
+      .notNull()
+      .references(() => jobs.id, { onDelete: "cascade" }),
+    /** The property (customer) it was worked at: time history is kept per house. */
+    contactId: text("contact_id").notNull(),
+    /** Service name as it is on the job, e.g. "Roof Wash". */
+    service: text("service").notNull(),
+    /** Where on the property, e.g. "Front", "Back", "Top". Empty when marked done without timing. */
+    place: text("place").notNull().default(""),
+    /** Null = marked done without timing (the house was already timed on an earlier visit). */
+    startedAt: tz("started_at"),
+    /** Null while the section is being worked. */
+    endedAt: tz("ended_at"),
+    staffName: text("staff_name").notNull(),
+    createdAt: tz("created_at").notNull().defaultNow(),
+  },
+  (t) => [
+    index("job_sections_job_idx").on(t.jobId),
+    index("job_sections_contact_idx").on(t.contactId),
+    // One section at a time: finish it before starting the next.
+    uniqueIndex("job_sections_running_idx").on(t.jobId).where(sql`${t.endedAt} is null`),
+  ],
+);
+
+export type JobSection = typeof jobSections.$inferSelect;

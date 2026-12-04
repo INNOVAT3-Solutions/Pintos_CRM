@@ -3,8 +3,8 @@ import { SESSION_COOKIE, verifySession } from "@/lib/auth/session";
 
 // Everything requires a signed-in staff member except these.
 // /e/<token> is the homeowner's estimate page: no login, protected by its secret link.
-// /api/webhooks/* authenticate with their own secret key.
-const PUBLIC = ["/login", "/setup", "/e", "/api/webhooks"];
+// /api/webhooks/* and /api/cron/* authenticate with their own secret key.
+const PUBLIC = ["/login", "/setup", "/e", "/c", "/api/webhooks", "/api/cron", "/api/public"];
 
 export async function middleware(req: NextRequest) {
   const { pathname } = req.nextUrl;

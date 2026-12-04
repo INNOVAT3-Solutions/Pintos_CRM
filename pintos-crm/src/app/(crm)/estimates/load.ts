@@ -36,5 +36,8 @@ export async function toBuilder(e: Estimate): Promise<BuilderEstimate> {
     ghlError: e.ghlError,
     ghlEstimateId: e.ghlEstimateId,
     ghlScheduleId: e.ghlScheduleId,
+    optionIds: e.optionIds,
+    packageOffers: e.packageOffers,
+    photoIds: e.photoIds,
   };
 }

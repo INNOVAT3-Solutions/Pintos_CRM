@@ -5,6 +5,7 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useEffect, useState } from "react";
 import { Menu, Plus, Search, X } from "lucide-react";
+import { getUnreadCount } from "@/lib/messages/inbox-actions";
 import { BottomNav } from "./bottom-nav";
 import { GlobalSearch } from "./global-search";
 import { Sidebar } from "./sidebar";
@@ -28,13 +29,27 @@ export function AppShell({
   // Leaving a page closes the phone search row.
   useEffect(() => setSearchOpen(false), [pathname]);
 
+  // Unread texts come from GHL, so they're fetched here after the page shows (never holding up the layout).
+  const [unread, setUnread] = useState(0);
+  useEffect(() => {
+    let alive = true;
+    const check = () => document.visibilityState === "visible" && getUnreadCount().then((n) => alive && setUnread(n), () => {});
+    check();
+    const t = setInterval(check, 30_000);
+    return () => {
+      alive = false;
+      clearInterval(t);
+    };
+  }, [pathname]);
+  const allBadges = unread ? { ...badges, "/messages": unread > 99 ? "99+" : String(unread) } : badges;
+
   return (
-    <div className="flex h-dvh overflow-hidden bg-canvas text-ink">
-      <Sidebar user={user} badges={badges} open={menuOpen} onNavigate={() => setMenuOpen(false)} />
+    <div className="flex h-dvh overflow-clip bg-canvas text-ink">
+      <Sidebar user={user} badges={allBadges} open={menuOpen} onNavigate={() => setMenuOpen(false)} />
       {menuOpen && (
         <button
           aria-label="Close menu"
-          className="fixed inset-0 z-30 bg-navy/30 md:hidden"
+          className="fixed inset-0 z-30 bg-navy/30 lg:hidden"
           onClick={() => setMenuOpen(false)}
         />
       )}
@@ -46,12 +61,12 @@ export function AppShell({
             <button
               aria-label="Open menu"
               aria-expanded={menuOpen}
-              className="flex size-11 shrink-0 cursor-pointer items-center justify-center rounded-lg text-ink hover:bg-hover md:hidden"
+              className="flex size-11 shrink-0 cursor-pointer items-center justify-center rounded-lg text-ink hover:bg-hover lg:hidden"
               onClick={() => setMenuOpen(true)}
             >
               <Menu size={24} aria-hidden />
             </button>
-            <Link href="/dashboard" aria-label="Pinto's Pressure Washing — dashboard" className="flex min-w-0 items-center md:hidden">
+            <Link href="/dashboard" aria-label="Pinto's Pressure Washing — dashboard" className="flex min-w-0 shrink-0 items-center lg:hidden">
               <Image src="/logo.png" alt="" width={124} height={83} priority className="h-[46px] w-auto" />
             </Link>
 
@@ -71,11 +86,18 @@ export function AppShell({
             </button>
             <Link
               href="/estimates/new"
-              aria-label="New estimate"
-              className="flex size-11 shrink-0 items-center justify-center rounded-[10px] bg-gradient-to-b from-brand-hi to-brand text-[13px] font-extrabold whitespace-nowrap text-white shadow-[var(--shadow-brand)] hover:brightness-105 md:size-auto md:px-4 md:py-[9px]"
+              className="hidden min-h-11 shrink-0 items-center rounded-[10px] border border-line-field bg-surface px-4 text-[13px] font-extrabold whitespace-nowrap text-ink hover:bg-hover lg:inline-flex pointer-fine:min-h-0 pointer-fine:py-[9px]"
+            >
+              New estimate
+            </Link>
+            {/* The main action: a new job starts with the customer's profile, then Measure, then the estimate. */}
+            <Link
+              href="/customers/new"
+              aria-label="New job"
+              className="flex size-11 shrink-0 items-center justify-center rounded-[10px] bg-gradient-to-b from-brand-hi to-brand text-[13.5px] font-extrabold whitespace-nowrap text-white shadow-[var(--shadow-brand)] hover:brightness-105 md:w-auto md:px-4"
             >
               <Plus size={22} strokeWidth={2.6} className="md:hidden" aria-hidden />
-              <span className="hidden md:inline">+ New estimate</span>
+              <span className="hidden md:inline">+ New job</span>
             </Link>
           </div>
 
@@ -88,7 +110,7 @@ export function AppShell({
 
         <main className="min-w-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain">{children}</main>
 
-        <BottomNav badges={badges} />
+        <BottomNav badges={allBadges} />
       </div>
     </div>
   );

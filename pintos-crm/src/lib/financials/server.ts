@@ -17,6 +17,8 @@ export interface MonthRow {
   key: string; // YYYY-MM
   label: string; // "Nov"
   work: number;
+  /** Jobs marked completed that month. */
+  jobsDone: number;
   collected: number;
   expenses: number;
 }
@@ -40,14 +42,14 @@ function lastMonths(n: number): { key: string; label: string }[] {
   return out;
 }
 
-interface RawTxn {
+export interface RawTxn {
   amount?: number;
   amountRefunded?: number;
   status?: string;
   liveMode?: boolean;
   createdAt?: string;
 }
-interface RawInvoice {
+export interface RawInvoice {
   _id: string;
   invoiceNumber?: string;
   name?: string;
@@ -94,6 +96,23 @@ export interface Financials {
   ghlError: string | null;
 }
 
+/*
+ * GHL's payments and invoices are paged through in full, which is slow; the
+ * dashboard and Financials reuse one fetch for a couple of minutes per server.
+ */
+const MONEY_TTL = 2 * 60_000;
+const mg = globalThis as unknown as { __pintosMoney?: { at: number; data: Promise<[RawTxn[], RawInvoice[]]> } };
+export function ghlMoney(): Promise<[RawTxn[], RawInvoice[]]> {
+  const hit = mg.__pintosMoney;
+  if (hit && Date.now() - hit.at < MONEY_TTL) return hit.data;
+  const data = Promise.all([ghlTransactions(), ghlInvoices()]);
+  mg.__pintosMoney = { at: Date.now(), data };
+  data.catch(() => {
+    if (mg.__pintosMoney?.data === data) mg.__pintosMoney = undefined; // don't keep a failure
+  });
+  return data;
+}
+
 const OPEN_INVOICE = new Set(["sent", "viewed", "partially_paid", "overdue", "payment_processing"]);
 
 export async function getFinancials(monthsBack = 6): Promise<Financials> {
@@ -111,16 +130,19 @@ export async function getFinancials(monthsBack = 6): Promise<Financials> {
   let invoices: RawInvoice[] = [];
   let ghlError: string | null = null;
   try {
-    [txns, invoices] = await Promise.all([ghlTransactions(), ghlInvoices()]);
+    [txns, invoices] = await ghlMoney();
   } catch (e) {
     ghlError = e instanceof Error ? e.message : String(e);
   }
 
-  const rows: MonthRow[] = months.map((m) => ({ ...m, work: 0, collected: 0, expenses: 0 }));
+  const rows: MonthRow[] = months.map((m) => ({ ...m, work: 0, jobsDone: 0, collected: 0, expenses: 0 }));
   const byKey = new Map(rows.map((r) => [r.key, r]));
   for (const j of jobs) {
     const r = j.completedAt && byKey.get(monthKey(j.completedAt));
-    if (r) r.work += j.amount;
+    if (r) {
+      r.work += j.amount;
+      r.jobsDone++;
+    }
   }
   for (const t of txns) {
     if (t.status !== "succeeded" || t.liveMode === false || !t.createdAt) continue;

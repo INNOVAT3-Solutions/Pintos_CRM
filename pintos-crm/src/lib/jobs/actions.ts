@@ -1,6 +1,6 @@
 "use server";
 
-import { eq, max } from "drizzle-orm";
+import { and, eq, isNull, max } from "drizzle-orm";
 import { revalidatePath } from "next/cache";
 import { z } from "zod";
 import { requireUser, type CurrentUser } from "@/lib/auth";
@@ -12,8 +12,11 @@ import { updateContact } from "@/lib/ghl/api";
 import { ymd } from "@/lib/ghl/estimates";
 import { moveDealForEstimate } from "@/lib/estimates/server";
 import { saveContact } from "@/lib/sync";
-import { easternIso, fmtDateTime } from "@/lib/format";
+import { easternIso, fmtDateTime, fmtDuration } from "@/lib/format";
 import { queueNextPlanVisit } from "./server";
+import { cancelJobMessages, queuePostJobFollowup } from "@/lib/messages/scheduled";
+import { confirmJob, requestConfirmation, sendOnMyWay } from "./confirm";
+import { sendJobDone } from "./done";
 
 export interface JobResult {
   ok?: string;
@@ -67,6 +70,8 @@ const scheduleSchema = z.object({
   hours: z.number().min(0.5).max(12),
   calendarId: z.string().min(5, "Pick a calendar"),
   assignedUserId: z.string().nullable(),
+  /** Text the customer a link to confirm the appointment. */
+  notify: z.boolean().optional(),
 });
 
 export async function scheduleJob(id: string, input: z.infer<typeof scheduleSchema>): Promise<JobResult> {
@@ -109,9 +114,12 @@ export async function scheduleJob(id: string, input: z.infer<typeof scheduleSche
   }
 
   const wasScheduled = job.status === "scheduled";
+  // A new time needs a new confirmation.
+  const timeChanged = job.scheduledStart?.getTime() !== new Date(start).getTime();
   await db
     .update(schema.jobs)
     .set({
+      ...(timeChanged ? { confirmedAt: null, confirmedVia: null, confirmRequestedAt: null } : {}),
       status: job.status === "in_progress" ? "in_progress" : "scheduled",
       scheduledStart: new Date(start),
       scheduledEnd: new Date(end),
@@ -123,8 +131,18 @@ export async function scheduleJob(id: string, input: z.infer<typeof scheduleSche
     .where(eq(schema.jobs.id, id));
   const warning = wasScheduled ? null : await moveDeal(job, /^scheduled$/i);
   await log(user, job.contactId, "job.schedule", `${wasScheduled ? "Rescheduled" : "Scheduled"} job #${job.number} for ${fmtDateTime(start)}`);
+
+  let texted = "";
+  let textProblem: string | null = null;
+  if (v.notify) {
+    const fresh = await loadJob(id);
+    const r = fresh ? await requestConfirmation(fresh, user.name) : { error: "job vanished" };
+    if (r.ok) texted = " The customer was texted a link to confirm.";
+    else textProblem = `Confirmation text not sent: ${r.error}`;
+  }
   refresh(job);
-  return { ok: `${wasScheduled ? "Rescheduled" : "Scheduled"} on the GHL calendar for ${fmtDateTime(start)}.`, warning: warning ? `In GHL: ${warning}.` : undefined };
+  const warnings = [warning ? `In GHL: ${warning}.` : null, textProblem].filter(Boolean).join(" ");
+  return { ok: `${wasScheduled ? "Rescheduled" : "Scheduled"} on the GHL calendar for ${fmtDateTime(start)}.${texted}`, warning: warnings || undefined };
 }
 
 export async function unscheduleJob(id: string): Promise<JobResult> {
@@ -156,7 +174,7 @@ export async function setJobStatus(id: string, status: "in_progress" | "complete
   const job = await loadJob(id);
   if (!job) return { error: "That job no longer exists." };
   if (job.status === "completed" || job.status === "cancelled") return { error: `This job is already ${job.status}.` };
-  if (status === "in_progress" && job.status !== "scheduled") return { error: "Schedule the job before starting it." };
+  if (status === "in_progress" && job.status === "in_progress") return { error: "This job is already started." };
 
   const problems: string[] = [];
   const db = await getDb();
@@ -164,12 +182,23 @@ export async function setJobStatus(id: string, status: "in_progress" | "complete
     .update(schema.jobs)
     .set({
       status,
+      // Start job / End job time the visit, so each house builds a history of how long it takes.
+      ...(status === "in_progress" ? { startedAt: new Date() } : {}),
       ...(status === "completed" ? { completedAt: new Date(), completedBy: user.name } : {}),
       updatedAt: new Date(),
     })
     .where(eq(schema.jobs.id, id));
 
+  // A section still on the clock stops when the job ends.
+  if (status !== "in_progress")
+    await db
+      .update(schema.jobSections)
+      .set({ endedAt: new Date() })
+      .where(and(eq(schema.jobSections.jobId, id), isNull(schema.jobSections.endedAt)));
+
   let next: Job | null = null;
+  let followUpAt: Date | null = null;
+  let donePhotos: Awaited<ReturnType<typeof sendJobDone>> | null = null;
   if (status === "completed") {
     if (job.appointmentId) {
       try {
@@ -181,6 +210,18 @@ export async function setJobStatus(id: string, status: "in_progress" | "complete
     const dealProblem = await moveDeal(job, /^completed$/i);
     if (dealProblem) problems.push(dealProblem);
     next = await queueNextPlanVisit(job);
+    try {
+      followUpAt = await queuePostJobFollowup(job, user.name);
+    } catch (e) {
+      problems.push(`follow-up text not scheduled (${errText(e)})`);
+    }
+    // Before & after photos to the customer, right away.
+    try {
+      donePhotos = await sendJobDone(job, user.name);
+      if (donePhotos.error) problems.push(`before & after text not sent (${donePhotos.error})`);
+    } catch (e) {
+      problems.push(`before & after text not sent (${errText(e)})`);
+    }
     // Record the service on the contact.
     try {
       const fields = await db.select().from(schema.ghlCustomFields).where(eq(schema.ghlCustomFields.model, "contact"));
@@ -194,7 +235,10 @@ export async function setJobStatus(id: string, status: "in_progress" | "complete
     } catch (e) {
       problems.push(`service dates not written to the contact (${errText(e)})`);
     }
-  } else if (status === "cancelled" && job.appointmentId) {
+  } else if (status === "cancelled") {
+    await cancelJobMessages(job.id);
+  }
+  if (status === "cancelled" && job.appointmentId) {
     try {
       await updateAppointment(job.appointmentId, { status: "cancelled" });
     } catch (e) {
@@ -204,10 +248,11 @@ export async function setJobStatus(id: string, status: "in_progress" | "complete
   if (problems.length) await db.update(schema.jobs).set({ ghlError: problems.join("; ") }).where(eq(schema.jobs.id, id));
 
   const verb = { in_progress: "Started", completed: "Completed", cancelled: "Cancelled" }[status];
-  await log(user, job.contactId, `job.${status}`, `${verb} job #${job.number}${next ? ` · next plan visit due ${next.dueDate}` : ""}`);
+  const took = status === "completed" && job.startedAt ? ` in ${fmtDuration(Date.now() - job.startedAt.getTime())}` : "";
+  await log(user, job.contactId, `job.${status}`, `${verb} job #${job.number}${took}${next ? ` · next plan visit due ${next.dueDate}` : ""}`);
   refresh(job);
   return {
-    ok: `${verb}.${next ? ` Next plan visit (job #${next.number}) is due ${next.dueDate}.` : ""}`,
+    ok: `${verb}${took}.${next ? ` Next plan visit (job #${next.number}) is due ${next.dueDate}.` : ""}${donePhotos?.sent ? ` ${donePhotos.sent}` : ""}${followUpAt ? ` Follow-up text goes out ${fmtDateTime(followUpAt)}.` : ""}`,
     warning: problems.length ? `In GHL: ${problems.join("; ")}.` : undefined,
   };
 }
@@ -275,4 +320,53 @@ export async function createJob(input: z.infer<typeof createSchema>): Promise<Jo
   await log(user, v.contactId, "job.create", `Created job #${row.number}: ${v.title}`);
   refresh(row);
   return { ok: "Job created.", id: row.id };
+}
+
+/* ---------------- Appointment confirmation ---------------- */
+
+/** (Re)send the confirm-link text for a scheduled job. */
+export async function requestJobConfirmation(id: string): Promise<JobResult> {
+  const user = await requireUser();
+  const job = await loadJob(id);
+  if (!job) return { error: "That job no longer exists." };
+  const r = await requestConfirmation(job, user.name);
+  refresh(job);
+  return r;
+}
+
+/** Staff mark it confirmed (e.g. the customer called). No text goes out. */
+export async function markJobConfirmed(id: string): Promise<JobResult> {
+  const user = await requireUser();
+  const job = await loadJob(id);
+  if (!job) return { error: "That job no longer exists." };
+  if (job.status !== "scheduled") return { error: "Only scheduled jobs can be confirmed." };
+  await confirmJob(job, "staff", user.name);
+  refresh(job);
+  return { ok: "Marked confirmed (and confirmed on the GHL appointment)." };
+}
+
+/** Text "on my way" with the crew member's photo. */
+export async function sendJobOnMyWay(id: string): Promise<JobResult> {
+  const user = await requireUser();
+  const job = await loadJob(id);
+  if (!job) return { error: "That job no longer exists." };
+  if (job.status === "completed" || job.status === "cancelled") return { error: `This job is ${job.status}.` };
+  const r = await sendOnMyWay(job, user.name);
+  refresh(job);
+  return r;
+}
+
+/* ---------------- Before & after ---------------- */
+
+/** Send (or retry) the before & after text for a completed job, e.g. after adding photos late. */
+export async function sendJobDonePhotos(id: string): Promise<JobResult> {
+  const user = await requireUser();
+  const job = await loadJob(id);
+  if (!job) return { error: "That job no longer exists." };
+  if (job.status !== "completed") return { error: "The before & after goes out when the job is completed." };
+  const r = await sendJobDone(job, user.name);
+  refresh(job);
+  if (r.error) return { error: `Not sent: ${r.error}.` };
+  if (r.skipped) return { error: `Not sent: ${r.skipped}.` };
+  return { ok: r.sent };
 }

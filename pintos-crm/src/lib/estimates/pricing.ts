@@ -38,7 +38,11 @@ export function describeLine(l: Pick<EstimateLine, "unit" | "qty" | "unitPrice">
   return `${qty} ${UNIT_LABEL[l.unit].short} × ${money(l.unitPrice)}`;
 }
 
-export const subtotal = (lines: EstimateLine[]) => cents(lines.reduce((s, l) => s + lineTotal(l), 0));
+/** Extras the customer can add aren't part of the estimate until picked. */
+export const requiredLines = <T extends Pick<EstimateLine, "optional">>(lines: T[]) => lines.filter((l) => !l.optional);
+export const extraLines = <T extends Pick<EstimateLine, "optional">>(lines: T[]) => lines.filter((l) => !!l.optional);
+
+export const subtotal = (lines: EstimateLine[]) => cents(requiredLines(lines).reduce((s, l) => s + lineTotal(l), 0));
 
 /** Default per-visit maintenance price for a service: the plan % of its full price. */
 export const defaultPerVisit = (fullPrice: number, terms: Pick<PlanTerms, "maintenancePct">) =>
@@ -49,7 +53,7 @@ export interface PlanQuote {
   annual: number;
   /** Bill as often as the most frequent service. */
   billingMonths: number;
-  /** Even amount charged each billing date (never below the plan minimum). */
+  /** Even amount charged each billing date. */
   billingAmount: number;
   /** Discount on today's service for joining. */
   discountPct: number;
@@ -61,7 +65,7 @@ export function quotePlan(items: Pick<PlanItem, "name" | "perVisit" | "frequency
   if (!items.length) return null;
   const annual = cents(items.reduce((s, i) => s + i.perVisit * (12 / monthsOf(i.frequency)), 0));
   const billingMonths = Math.min(...items.map((i) => monthsOf(i.frequency)));
-  const billingAmount = cents(Math.max(annual / (12 / billingMonths), terms.minPerBilling || 0));
+  const billingAmount = cents(annual / (12 / billingMonths));
   const discountPct = terms.tierEnabled && annual >= terms.tierMinAnnual ? terms.tierPct : terms.discountPct;
 
   const visits: PlanQuote["visits"] = [];
@@ -72,21 +76,73 @@ export function quotePlan(items: Pick<PlanItem, "name" | "perVisit" | "frequency
   return { annual, billingMonths, billingAmount, discountPct, visits };
 }
 
-export interface Totals {
-  subtotal: number;
+/** A package picked on the estimate: a one-time bundle of services at a discount. */
+export interface PackagePick {
+  name: string;
   discountPct: number;
-  discount: number;
-  today: number;
-  plan: PlanQuote | null;
+  /** Its services priced for this house. Any not already on the estimate are added to today's job. */
+  items: EstimateLine[];
 }
 
-/** What the customer pays today, with or without joining the plan. */
-export function totals(lines: EstimateLine[], planItems: PlanItem[] | null, terms: PlanTerms): Totals {
-  const sub = subtotal(lines);
+export interface Totals {
+  /** Standard price of today's work (estimate lines + services a package adds). */
+  subtotal: number;
+  /** Membership join discount (0 when not joining). */
+  discountPct: number;
+  /** Total taken off today. */
+  discount: number;
+  /** Part of the discount from the package, and from joining the membership. */
+  packageDiscount: number;
+  planDiscount: number;
+  today: number;
+  plan: PlanQuote | null;
+  /** Today's work: the estimate lines, then any services the package adds. */
+  lines: EstimateLine[];
+  /** % off each of `lines`. */
+  pct: number[];
+  /** Which of `lines` the package covers. */
+  covered: boolean[];
+}
+
+/**
+ * What the customer pays today. A package adds its services and takes its % off
+ * those; joining the membership takes its % off today's work. The two never add
+ * up: each service gets whichever discount is bigger.
+ */
+export function totals(allLines: EstimateLine[], planItems: PlanItem[] | null, terms: PlanTerms, pkg: PackagePick | null = null): Totals {
+  const lines = requiredLines(allLines);
   const plan = planItems && planItems.length ? quotePlan(planItems, terms) : null;
-  const discountPct = plan ? plan.discountPct : 0;
-  const discount = cents((sub * discountPct) / 100);
-  return { subtotal: sub, discountPct, discount, today: cents(sub - discount), plan };
+  const joinPct = plan ? plan.discountPct : 0;
+  const inPkg = new Set((pkg?.items ?? []).map((i) => i.serviceId).filter((x): x is string => !!x));
+  const all = pkg ? [...lines, ...pkg.items.filter((i) => !i.serviceId || !lines.some((l) => l.serviceId === i.serviceId))] : lines;
+  const covered = all.map((l) => !!pkg && !!l.serviceId && inPkg.has(l.serviceId));
+  const pct = covered.map((c) => (c ? Math.max(pkg!.discountPct, joinPct) : joinPct));
+  let packageDiscount = 0;
+  let planDiscount = 0;
+  all.forEach((l, i) => {
+    const off = cents((lineTotal(l) * pct[i]) / 100);
+    if (covered[i] && pkg!.discountPct >= joinPct) packageDiscount += off;
+    else planDiscount += off;
+  });
+  const sub = subtotal(all);
+  const discount = cents(packageDiscount + planDiscount);
+  return {
+    subtotal: sub,
+    discountPct: joinPct,
+    discount,
+    packageDiscount: cents(packageDiscount),
+    planDiscount: cents(planDiscount),
+    today: cents(sub - discount),
+    plan,
+    lines: all,
+    pct,
+    covered,
+  };
+}
+
+/** Offers saved before packages became one-time bundles had no line prices: ignore those. */
+export function usableOffers<T extends { items: unknown[] }>(offers: T[]): T[] {
+  return offers.filter((o) => o.items.length > 0 && o.items.every((i) => typeof (i as { unitPrice?: unknown }).unitPrice === "number"));
 }
 
 /** Calendar date `months` after `from`, in the business's own terms (same day of month, clamped). */

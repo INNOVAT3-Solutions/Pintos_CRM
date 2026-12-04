@@ -20,15 +20,10 @@ export const planSettingsSchema = z.object({
   tierEnabled: z.boolean(),
   tierMinAnnual: z.number().min(0).max(1_000_000),
   tierPct: z.number().min(0).max(80),
-  /** Each bill is at least this much (0 = no minimum). */
-  minPerBilling: z.number().min(0).max(100_000),
-  /** Shown in the plan terms. */
-  commitmentMonths: z.number().int().min(0).max(60),
   /** Frequencies homeowners can choose. */
   frequencies: z.array(frequency).min(1),
-  /** Days an estimate stays valid. */
-  validDays: z.number().int().min(1).max(365),
 });
+// No minimum per bill, no minimum term and no estimate expiry: Pinto doesn't use them.
 
 export type PlanSettings = z.infer<typeof planSettingsSchema>;
 
@@ -40,10 +35,7 @@ export const DEFAULT_PLAN_SETTINGS: PlanSettings = {
   tierEnabled: false,
   tierMinAnnual: 1200,
   tierPct: 20,
-  minPerBilling: 0,
-  commitmentMonths: 12,
   frequencies: ["monthly", "bimonthly", "quarterly", "semiannual", "annual"],
-  validDays: 30,
 };
 
 export async function getPlanSettings(): Promise<PlanSettings> {
@@ -67,8 +59,8 @@ export const termsFrom = (s: PlanSettings): PlanTerms => ({
   tierEnabled: s.tierEnabled,
   tierMinAnnual: s.tierMinAnnual,
   tierPct: s.tierPct,
-  minPerBilling: s.minPerBilling,
-  commitmentMonths: s.commitmentMonths,
+  minPerBilling: 0,
+  commitmentMonths: 0,
   frequencies: s.frequencies,
 });
 

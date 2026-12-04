@@ -6,7 +6,7 @@ import { getSchedule } from "@/lib/calendar/schedule";
 import { getFinancials } from "@/lib/financials/server";
 import { ensureFresh } from "@/lib/sync";
 import { subtotal } from "@/lib/estimates/pricing";
-import { ago, easternParts, fmtDate, money, startOfMonthEastern } from "@/lib/format";
+import { ago, easternParts, fmtDate, money, startOfMonthEastern, startOfYearEastern } from "@/lib/format";
 import { Card, Pill, SectionLabel } from "@/components/ui";
 import { ScheduleCalendar } from "@/components/schedule/schedule-calendar";
 
@@ -17,18 +17,21 @@ function greeting() {
   return h < 12 ? "Good morning" : h < 17 ? "Good afternoon" : "Good evening";
 }
 
-export default async function DashboardPage() {
+export default async function DashboardPage({ searchParams }: { searchParams: Promise<{ range?: string }> }) {
   const me = await requireUser();
+  const ytd = (await searchParams).range === "ytd";
   const sync = await ensureFresh().catch(() => null);
   const db = await getDb();
-  const monthStart = startOfMonthEastern();
   const today = easternParts(new Date()).date;
+  const year = today.slice(0, 4);
+  // KPIs cover this month, or January 1st to today with ?range=ytd.
+  const periodStart = ytd ? startOfYearEastern() : startOfMonthEastern();
   const fortnightAgo = new Date(Date.now() - 14 * 86_400_000);
 
-  const [fin, openDeals, estimatesThisMonth, waiting, toSchedule, problemsE, problemsJ, newLeads, schedule] = await Promise.all([
-    getFinancials(1),
+  const [fin, openDeals, estimatesInPeriod, waiting, toSchedule, problemsE, problemsJ, newLeads, schedule] = await Promise.all([
+    getFinancials(ytd ? Number(today.slice(5, 7)) : 1),
     db.select({ value: schema.ghlOpportunities.value }).from(schema.ghlOpportunities).where(eq(schema.ghlOpportunities.status, "open")),
-    db.select().from(schema.estimates).where(and(isNotNull(schema.estimates.sentAt), gte(schema.estimates.sentAt, monthStart))),
+    db.select().from(schema.estimates).where(and(isNotNull(schema.estimates.sentAt), gte(schema.estimates.sentAt, periodStart))),
     db.select().from(schema.estimates).where(inArray(schema.estimates.status, ["sent", "viewed"])).orderBy(schema.estimates.sentAt).limit(6),
     db.select().from(schema.jobs).where(eq(schema.jobs.status, "to_schedule")).orderBy(schema.jobs.dueDate).limit(6),
     db.select({ id: schema.estimates.id, number: schema.estimates.number, err: schema.estimates.ghlError }).from(schema.estimates).where(isNotNull(schema.estimates.ghlError)).limit(5),
@@ -41,16 +44,28 @@ export default async function DashboardPage() {
   const contacts = ids.length ? await db.select({ id: schema.ghlContacts.id, name: schema.ghlContacts.name }).from(schema.ghlContacts).where(inArray(schema.ghlContacts.id, ids)) : [];
   const name = new Map(contacts.map((c) => [c.id, c.name]));
 
-  const accepted = estimatesThisMonth.filter((e) => e.status === "accepted").length;
-  const decided = estimatesThisMonth.filter((e) => e.status === "accepted" || e.status === "declined").length;
-  const m = fin.thisMonth;
+  const accepted = estimatesInPeriod.filter((e) => e.status === "accepted").length;
+  const decided = estimatesInPeriod.filter((e) => e.status === "accepted" || e.status === "declined").length;
+  const m = ytd
+    ? {
+        label: `${year} so far`,
+        work: fin.months.reduce((s, r) => s + r.work, 0),
+        collected: fin.months.reduce((s, r) => s + r.collected, 0),
+        jobsDone: fin.months.reduce((s, r) => s + r.jobsDone, 0),
+      }
+    : fin.thisMonth;
   const pipeline = openDeals.reduce((s, d) => s + d.value, 0);
 
   const kpis = [
-    { label: "Work completed", value: money(m.work), sub: `${m.label} · jobs marked done` },
-    { label: "Collected", value: money(m.collected), sub: `${m.label} · paid in GHL` },
+    // Work done and the money that came in, in one tile; the count of finished jobs beside it.
+    { label: "Work completed", value: money(m.work), sub: `${money(m.collected)} collected · ${m.label}` },
+    {
+      label: "Jobs completed",
+      value: String(m.jobsDone),
+      sub: m.jobsDone ? `${money(m.work / m.jobsDone)} average · ${m.label}` : `None yet in ${m.label}`,
+    },
     { label: "Open pipeline", value: money(pipeline), sub: `${openDeals.length} open deal${openDeals.length === 1 ? "" : "s"}` },
-    { label: "Estimates sent", value: String(estimatesThisMonth.length), sub: decided ? `${accepted} accepted (${Math.round((accepted / decided) * 100)}% of decided)` : `${accepted} accepted so far` },
+    { label: "Estimates sent", value: String(estimatesInPeriod.length), sub: decided ? `${accepted} accepted (${Math.round((accepted / decided) * 100)}% of decided)` : `${accepted} accepted so far` },
     { label: "Plan revenue / month", value: money(fin.plans.monthlyRecurring), sub: `${fin.plans.members} plan member${fin.plans.members === 1 ? "" : "s"}` },
   ];
   const problems = [
@@ -60,13 +75,33 @@ export default async function DashboardPage() {
 
   return (
     <div className="mx-auto max-w-[1240px] px-4 pt-[26px] pb-11 md:px-7">
-      <div className="mb-5">
-        <h1 className="font-display text-[27px] font-extrabold tracking-[-0.3px] text-ink">
-          {greeting()}, {me.name.split(" ")[0]}.
-        </h1>
-        <div className="mt-0.5 text-[13.5px] font-semibold text-muted">
-          Here&apos;s how Pinto&apos;s is doing this month.
-          {sync?.lastError && <span className="ml-2 text-warn">GHL sync problem — some numbers may be out of date.</span>}
+      <div className="mb-5 flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <h1 className="font-display text-[27px] font-extrabold tracking-[-0.3px] text-ink">
+            {greeting()}, {me.name.split(" ")[0]}.
+          </h1>
+          <div className="mt-0.5 text-[13.5px] font-semibold text-muted">
+            Here&apos;s how Pinto&apos;s is doing {ytd ? `in ${year} so far` : "this month"}.
+            {sync?.lastError && <span className="ml-2 text-warn">GHL sync problem — some numbers may be out of date.</span>}
+          </div>
+        </div>
+        <div role="group" aria-label="Dashboard period" className="flex rounded-xl border border-line-field bg-surface p-1">
+          {[
+            { href: "/dashboard", label: "This month", on: !ytd },
+            { href: "/dashboard?range=ytd", label: "Year to date", on: ytd },
+          ].map((p) => (
+            <Link
+              key={p.href}
+              href={p.href}
+              scroll={false}
+              aria-current={p.on ? "page" : undefined}
+              className={`flex min-h-10 items-center rounded-lg px-3.5 text-[13px] font-extrabold transition-colors pointer-fine:min-h-9 ${
+                p.on ? "bg-navy text-white" : "text-ink-2 hover:bg-hover"
+              }`}
+            >
+              {p.label}
+            </Link>
+          ))}
         </div>
       </div>
 

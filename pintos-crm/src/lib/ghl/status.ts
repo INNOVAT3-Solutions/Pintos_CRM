@@ -221,7 +221,34 @@ const PROBES: Probe[] = [
   },
 ];
 
-export async function getGhlStatus(): Promise<GhlStatus> {
+/*
+ * The status check makes a GHL call per capability; Settings reuses the result
+ * for a few minutes. "Recheck" clears it (clearGhlStatusCache).
+ */
+const sg = globalThis as unknown as { __pintosStatus?: { at: number; data: Promise<GhlStatus> } };
+const STATUS_TTL = 5 * 60_000;
+
+export function clearGhlStatusCache() {
+  sg.__pintosStatus = undefined;
+}
+
+export function getGhlStatus(): Promise<GhlStatus> {
+  const hit = sg.__pintosStatus;
+  if (hit && Date.now() - hit.at < STATUS_TTL) return hit.data;
+  const data = checkGhlStatus();
+  sg.__pintosStatus = { at: Date.now(), data };
+  data.then(
+    (s) => {
+      if (!s.connected && sg.__pintosStatus?.data === data) sg.__pintosStatus = undefined; // retry problems next time
+    },
+    () => {
+      if (sg.__pintosStatus?.data === data) sg.__pintosStatus = undefined;
+    },
+  );
+  return data;
+}
+
+async function checkGhlStatus(): Promise<GhlStatus> {
   const checkedAt = new Date().toISOString();
   let loc: string;
   try {

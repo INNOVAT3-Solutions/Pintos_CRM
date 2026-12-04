@@ -10,7 +10,7 @@ import { GhlError } from "@/lib/ghl/client";
 import * as api from "@/lib/ghl/api";
 import { saveContact, saveOpportunity, syncAll } from "@/lib/sync";
 import { money } from "@/lib/format";
-import { CUSTOMER_TYPE_KEY, EDITABLE_TYPES, PROFILE_FIELD_GROUPS } from "./fields";
+import { CUSTOMER_TYPE_KEY, EDITABLE_TYPES, PROFILE_FIELD_GROUPS, PROPERTY_ADDRESS_KEY } from "./fields";
 
 /**
  * Every write goes to GHL first. Only when GHL accepts it do we save the record
@@ -188,6 +188,8 @@ const newCustomerSchema = z.object({
   city: z.string().trim().max(80),
   state: z.string().trim().max(40),
   postalCode: z.string().trim().max(20),
+  /** Full address as Google formatted it, when picked from the suggestions. */
+  propertyAddress: z.string().trim().max(300),
   customerType: z.enum(["", "Residential", "Commercial"]),
   addToPipeline: z.enum(["on", ""]),
   dealValue: z.string().trim(),
@@ -202,13 +204,19 @@ export async function createCustomer(_: ActionResult, form: FormData): Promise<A
   });
   if (!parsed.success) return { error: parsed.error.issues[0]?.message, values };
   const v = parsed.data;
-  if (!(v.firstName || v.lastName || v.companyName)) return { error: "Enter a name or company.", values };
-  if (!(v.email || v.phone)) return { error: "Enter an email or phone so the team can reach them.", values };
+  // Only a name is required: on a new job the profile is started on site and filled in later.
+  if (!(v.firstName || v.lastName || v.companyName)) return { error: "Enter the customer's name.", values };
   const dealValue = v.dealValue ? Number(v.dealValue.replace(/[,$]/g, "")) : 0;
   if (!Number.isFinite(dealValue) || dealValue < 0) return { error: "Deal value must be a number.", values };
 
   const db = await getDb();
   const defs = await db.select().from(schema.ghlCustomFields).where(eq(schema.ghlCustomFields.fieldKey, CUSTOMER_TYPE_KEY));
+  const [propDef] = await db.select().from(schema.ghlCustomFields).where(eq(schema.ghlCustomFields.fieldKey, PROPERTY_ADDRESS_KEY));
+  const customFields: { id: string; field_value: string }[] = [];
+  if (v.customerType && defs[0]) customFields.push({ id: defs[0].id, field_value: v.customerType });
+  // Measure opens on the property address, so the house is on screen right away.
+  const propertyAddress = v.propertyAddress || [v.address1, v.city, v.state, v.postalCode].filter(Boolean).join(", ");
+  if (propDef && propertyAddress) customFields.push({ id: propDef.id, field_value: propertyAddress });
 
   let contact: api.RawContact;
   try {
@@ -224,7 +232,7 @@ export async function createCustomer(_: ActionResult, form: FormData): Promise<A
       postalCode: v.postalCode || null,
       source: "Pintos CRM",
       tags: v.customerType ? [`customer:${v.customerType.toLowerCase()}`] : [],
-      customFields: v.customerType && defs[0] ? [{ id: defs[0].id, field_value: v.customerType }] : undefined,
+      customFields: customFields.length ? customFields : undefined,
     });
     await saveContact(contact);
   } catch (e) {

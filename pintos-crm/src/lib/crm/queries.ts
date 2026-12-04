@@ -1,9 +1,11 @@
 import "server-only";
 import { and, desc, eq, ilike, inArray, sql } from "drizzle-orm";
 import { getDb, schema } from "@/lib/db";
-import type { GhlContact, GhlCustomField, GhlOpportunity, GhlPipeline, PipelineStage } from "@/lib/db/schema";
+import type { Frequency, GhlContact, GhlCustomField, GhlOpportunity, GhlPipeline, PipelineStage } from "@/lib/db/schema";
 import { startOfMonthEastern } from "@/lib/format";
 import { CUSTOMER_TYPE_KEY, PROFILE_FIELD_GROUPS, PROPERTY_ADDRESS_KEY } from "./fields";
+import { cycleFromLabel, type PlanCycle } from "./plan-cycle";
+import { TEAM_TAG } from "@/lib/messages/crew-alert";
 
 /* ---------------- Shared helpers ---------------- */
 
@@ -73,7 +75,13 @@ export async function listCustomers(opts: { q?: string; filter?: CustomerFilter 
     db
       .select()
       .from(schema.ghlContacts)
-      .where(q ? ilike(schema.ghlContacts.searchText, `%${q.replace(/[%_\\]/g, (m) => `\\${m}`)}%`) : undefined)
+      .where(
+        and(
+          q ? ilike(schema.ghlContacts.searchText, `%${q.replace(/[%_\\]/g, (m) => `\\${m}`)}%`) : undefined,
+          // The crew's own GHL contacts (used only to text them about new jobs) aren't customers.
+          sql`not (${schema.ghlContacts.tags} @> ${JSON.stringify([TEAM_TAG])}::jsonb)`,
+        ),
+      )
       .orderBy(desc(schema.ghlContacts.dateAdded)),
     db.select().from(schema.ghlOpportunities).where(eq(schema.ghlOpportunities.status, "open")),
     getPipelines(),
@@ -223,7 +231,26 @@ export interface BoardCard {
   contactDetail: string | null;
   assignee: string | null;
   lastStageChangeAt: string | null;
+  /** The customer's membership billing cycle (used by the Members tab). */
+  plan: PlanCycle | null;
+  /**
+   * Each service on their membership with its own frequency (from the estimate they
+   * accepted in the CRM). A member with windows quarterly and a roof yearly has two.
+   * Empty for members set up only in GHL.
+   */
+  planServices: MemberService[];
 }
+
+export interface MemberService {
+  name: string;
+  frequency: Frequency;
+  /** Member price per visit. */
+  perVisit: number | null;
+  /** Next time it's due, YYYY-MM-DD (from when they joined, every N months). */
+  nextDue: string | null;
+}
+
+const FREQ_MONTHS: Record<Frequency, number> = { monthly: 1, bimonthly: 2, quarterly: 3, semiannual: 6, annual: 12 };
 
 export interface Board {
   pipelines: { id: string; name: string }[];
@@ -250,14 +277,54 @@ export async function getBoard(pipelineId?: string): Promise<Board> {
     .orderBy(desc(schema.ghlOpportunities.lastStageChangeAt));
 
   const contactIds = [...new Set(opps.map((o) => o.contactId).filter((x): x is string => !!x))];
-  const [contacts, users, fields] = await Promise.all([
+  const [contacts, users, fields, joined] = await Promise.all([
     contactIds.length
       ? db.select().from(schema.ghlContacts).where(inArray(schema.ghlContacts.id, contactIds))
       : Promise.resolve([] as GhlContact[]),
     db.select({ id: schema.ghlUsers.id, name: schema.ghlUsers.name }).from(schema.ghlUsers),
     fieldsByKey(),
+    // Plans joined on estimates accepted in the CRM, newest first.
+    contactIds.length
+      ? db
+          .select({ contactId: schema.estimates.contactId, choice: schema.estimates.choice, planItems: schema.estimates.planItems, decidedAt: schema.estimates.decidedAt })
+          .from(schema.estimates)
+          .where(and(inArray(schema.estimates.contactId, contactIds), eq(schema.estimates.status, "accepted")))
+          .orderBy(desc(schema.estimates.decidedAt))
+      : Promise.resolve([]),
   ]);
   const byId = new Map(contacts.map((c) => [c.id, c]));
+  const cycleFieldId = fields.get("contact.plan_billing_cycle")?.id;
+  const planOf = (contactId: string | null, c: GhlContact | undefined): PlanCycle | null => {
+    if (!contactId) return null;
+    const est = joined.find((e) => e.contactId === contactId && e.choice?.joinedPlan && e.choice.billingMonths > 0);
+    if (est?.choice) return { months: est.choice.billingMonths, perBill: est.choice.billingAmount || null };
+    const months = cycleFieldId && c ? cycleFromLabel(c.custom[cycleFieldId]) : null;
+    return months ? { months, perBill: null } : null;
+  };
+  const today = new Date().toISOString().slice(0, 10);
+  const servicesOf = (contactId: string | null): MemberService[] => {
+    if (!contactId) return [];
+    const est = joined.find((e) => e.contactId === contactId && e.choice?.joinedPlan && e.choice.items?.length);
+    if (!est?.choice) return [];
+    return est.choice.items.map((it) => {
+      const offered = est.planItems.find((pi) => (it.serviceId && pi.serviceId === it.serviceId) || pi.name === it.name);
+      // Next due: every N months from the day they joined (first visit one cycle after joining).
+      let nextDue: string | null = null;
+      if (est.decidedAt) {
+        const step = FREQ_MONTHS[it.frequency] ?? 12;
+        const d = new Date(est.decidedAt);
+        for (let k = 1; k < 400; k++) {
+          const x = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + k * step, Math.min(d.getUTCDate(), 28), 12));
+          const iso = x.toISOString().slice(0, 10);
+          if (iso >= today) {
+            nextDue = iso;
+            break;
+          }
+        }
+      }
+      return { name: it.name, frequency: it.frequency, perVisit: offered?.perVisit ?? null, nextDue };
+    });
+  };
   const userName = new Map(users.map((u) => [u.id, u.name]));
   const addrId = fields.get(PROPERTY_ADDRESS_KEY)?.id;
 
@@ -277,6 +344,8 @@ export async function getBoard(pipelineId?: string): Promise<Board> {
         contactDetail: c ? serviceAddress(c, addrId) ?? c.phone ?? c.email : null,
         assignee: o.assignedTo ? userName.get(o.assignedTo) ?? null : null,
         lastStageChangeAt: (o.lastStageChangeAt ?? o.updatedAt)?.toISOString() ?? null,
+        plan: planOf(o.contactId, c),
+        planServices: servicesOf(o.contactId),
       };
     }),
   };

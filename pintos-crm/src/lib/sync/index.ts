@@ -1,4 +1,5 @@
 import "server-only";
+import { after } from "next/server";
 import { and, eq, getTableColumns, gte, inArray, lt, notInArray, or, sql } from "drizzle-orm";
 import { getDb, schema, type Db } from "@/lib/db";
 import type { CustomValues } from "@/lib/db/schema";
@@ -340,17 +341,28 @@ export async function getSyncInfo(): Promise<SyncInfo> {
 }
 
 /**
- * Re-sync if the mirror is stale. If GHL is unreachable but we have older data,
- * show that (with the error surfaced) rather than failing the page.
+ * Keep the mirror fresh without making anyone wait for GHL: if it's stale, the
+ * page is served from the mirror right away and the re-sync runs after the
+ * response is sent (the next click shows the new data). Only the very first
+ * sync — when there's nothing to show yet — blocks the page.
  */
 export async function ensureFresh(): Promise<SyncInfo> {
   const info = await getSyncInfo();
-  const age = info.lastSyncAt ? Date.now() - info.lastSyncAt.getTime() : Infinity;
-  if (age < FRESH_MS) return info;
-  try {
+  if (!info.lastSyncAt) {
     await syncAll();
-  } catch (e) {
-    if (!info.lastSyncAt) throw e; // nothing to fall back on
+    return getSyncInfo();
   }
-  return getSyncInfo();
+  if (Date.now() - info.lastSyncAt.getTime() >= FRESH_MS) {
+    const run = () =>
+      syncAll().then(
+        () => undefined,
+        (e) => console.error("background GHL sync:", e),
+      );
+    try {
+      after(run); // Vercel keeps the function alive until it finishes
+    } catch {
+      void run(); // not inside a request (scripts)
+    }
+  }
+  return info;
 }

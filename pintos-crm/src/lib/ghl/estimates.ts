@@ -51,7 +51,7 @@ export async function businessProfile(): Promise<BusinessProfile> {
 }
 
 /** The company details GHL prints on estimates and invoices. */
-async function business(): Promise<Business> {
+export async function business(): Promise<Business> {
   if (businessCache) return businessCache;
   const d = await ghl<{
     location: { name: string; phone?: string; address?: string; city?: string; state?: string; postalCode?: string; country?: string };
@@ -74,7 +74,7 @@ export interface ContactRef {
   phone?: string | null;
 }
 
-const contactDetails = (c: ContactRef) => ({
+export const contactDetails = (c: ContactRef) => ({
   id: c.id,
   name: c.name,
   ...(c.email ? { email: c.email } : {}),
@@ -84,7 +84,7 @@ const contactDetails = (c: ContactRef) => ({
 /** YYYY-MM-DD in Miami time. */
 export const ymd = (d: Date) => new Intl.DateTimeFormat("en-CA", { timeZone: "America/New_York" }).format(d);
 
-const item = (i: GhlLineItem) => ({
+export const item = (i: GhlLineItem) => ({
   name: i.name.slice(0, 200),
   description: i.description.slice(0, 500),
   currency: "USD",

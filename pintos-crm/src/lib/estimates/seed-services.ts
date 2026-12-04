@@ -158,7 +158,7 @@ export const SEED_SERVICES: SeedService[] = [
     "minPrice": 0.0,
     "description": "Our professional window cleaning service removes dirt, dust, pollen, water spots, and environmental buildup from your exterior windows, leaving them crystal clear and streak-free. We use professional-grade equipment and purified water systems to deliver a spotless finish while enhancing the appearance of your home. Service Includes: ✅ Cleaning of exterior window glass ✅ Removal of dirt, pollen, and environmental buildup ✅ Cleaning of window frames and sills (where accessible) ✅ Spot-free rinse using purified water technology ✅ Streak-free finish for improved clarity and curb appeal",
     "active": true,
-    "measureSurface": null,
+    "measureSurface": "windows",
     "needsReview": null,
     "sortOrder": 13
   },

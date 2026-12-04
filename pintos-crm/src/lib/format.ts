@@ -78,6 +78,13 @@ export function easternParts(at: Date | string): { date: string; time: string } 
 }
 
 /** Midnight on the 1st of the current month, Eastern time. */
+/** Midnight on January 1st of the current year, Miami time. */
+export function startOfYearEastern(now = new Date()): Date {
+  const y = Number(new Intl.DateTimeFormat("en-CA", { timeZone: TZ, year: "numeric" }).format(now));
+  const guess = new Date(Date.UTC(y, 0, 1));
+  return new Date(guess.getTime() - easternOffsetMinutes(guess) * 60_000);
+}
+
 export function startOfMonthEastern(now = new Date()): Date {
   const [y, mo] = new Intl.DateTimeFormat("en-CA", { timeZone: TZ, year: "numeric", month: "2-digit" })
     .format(now)
@@ -112,3 +119,11 @@ export const initials = (name: string) =>
     .join("")
     .slice(0, 2)
     .toUpperCase() || "?";
+
+/** 1 h 25 min · 40 min */
+export function fmtDuration(ms: number): string {
+  const min = Math.max(1, Math.round(ms / 60_000));
+  const h = Math.floor(min / 60);
+  const m = min % 60;
+  return h ? `${h} h${m ? ` ${m} min` : ""}` : `${m} min`;
+}
