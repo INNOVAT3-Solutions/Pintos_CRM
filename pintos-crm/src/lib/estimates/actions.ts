@@ -246,7 +246,7 @@ export async function sendEstimate(id: string): Promise<EstimateResult> {
   revalidatePath(`/customers/${contact.id}`);
   revalidatePath("/pipeline");
   return {
-    ok: "Estimate is live. Share the link, or send it by email or text below.",
+    ok: `The link is ready, but nothing has been sent to ${contact.name} yet. Use “Email via GHL” or “Text via GHL” below to send it to them.`,
     warning: problems.length ? `Sent, but in GHL: ${problems.join("; ")}.` : undefined,
     link,
   };
@@ -293,9 +293,10 @@ export async function messageEstimate(id: string, channel: "email" | "sms"): Pro
   } catch (e) {
     return { error: `GHL couldn't send it: ${errText(e)}` };
   }
-  await db_log(user, c.id, `Sent estimate #${est.number} by ${channel === "sms" ? "text" : "email"}`);
+  const to = `${c.name} at ${channel === "sms" ? c.phone : c.email}`;
+  await db_log(user, c.id, `${channel === "sms" ? "Texted" : "Emailed"} estimate #${est.number} to ${to}`);
   revalidatePath(`/customers/${c.id}`);
-  return { ok: `Sent by ${channel === "sms" ? "text" : "email"} through GHL.` };
+  return { ok: `${channel === "sms" ? "Texted" : "Emailed"} to ${to} through GHL.` };
 }
 
 async function db_log(user: { id: string; name: string }, contactId: string, summary: string) {

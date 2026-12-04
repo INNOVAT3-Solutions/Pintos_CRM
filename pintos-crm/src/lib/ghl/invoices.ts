@@ -79,3 +79,24 @@ export async function invoiceStatus(id: string): Promise<{ status: InvoiceStatus
 export async function startSchedule(id: string, liveMode: boolean) {
   await ghl(`/invoices/schedule/${id}/schedule`, { method: "POST", body: { altId: locationId(), altType: "location", liveMode } });
 }
+
+/* ---------------- Undo (Reopen an accepted estimate) ----------------
+ * Shapes from GHL's own API spec (GoHighLevel/highlevel-api-docs, apps/invoices.json):
+ * void-invoice and delete-estimate take altId/altType in the JSON body;
+ * delete-invoice-schedule takes them in the query string.
+ */
+
+/** Void an unpaid invoice so its pay link stops working. */
+export async function voidInvoice(id: string) {
+  await ghl(`/invoices/${id}/void`, { method: "POST", body: { altId: locationId(), altType: "location" } });
+}
+
+/** Delete an estimate from GHL (the one made when the customer accepted). */
+export async function deleteGhlEstimate(id: string) {
+  await ghl(`/invoices/estimate/${id}`, { method: "DELETE", body: { altId: locationId(), altType: "location" } });
+}
+
+/** Delete a recurring plan schedule (made as a draft when the customer joined the plan). */
+export async function deleteSchedule(id: string) {
+  await ghl(`/invoices/schedule/${id}`, { method: "DELETE", query: { altId: locationId(), altType: "location" } });
+}

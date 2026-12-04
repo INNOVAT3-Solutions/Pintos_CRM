@@ -13,7 +13,7 @@ import { optionsCardProps } from "@/lib/options/view";
 import { PropertyOptions } from "@/components/property-options";
 import { ScheduledText } from "@/components/scheduled-text";
 import { frequencyLabel } from "@/lib/estimates/pricing";
-import { Card, Pill } from "@/components/ui";
+import { BrandRule, Card, Pill } from "@/components/ui";
 import { CrewNotes, EndJobButton, JobChecklist, JobControls, OtherJobActions, StartJobButton } from "./job-controls";
 import { JobWalkthrough } from "./job-walkthrough";
 import { JobSections } from "./job-sections";
@@ -191,6 +191,7 @@ export default async function JobPage({ params }: { params: Promise<{ id: string
             job.title
           )}
         </h1>
+          <BrandRule />
         {job.address && (
           <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1.5">
             <span className="flex items-center gap-1 text-[13.5px] font-semibold text-ink-2">

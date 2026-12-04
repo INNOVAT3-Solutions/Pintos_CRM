@@ -58,7 +58,7 @@ export default async function CustomersPage({
         }
       />
 
-      <div className="mb-3.5 grid grid-cols-2 gap-x-7 gap-y-3 rounded-2xl bg-gradient-to-br from-navy to-[#16406B] px-5 py-4 shadow-[0_10px_28px_rgba(10,27,46,0.22)] sm:flex sm:items-center">
+      <div className="mb-3.5 grid grid-cols-2 gap-x-7 gap-y-3 brand-texture rounded-2xl bg-gradient-to-br from-navy to-[#16406B] px-5 py-4 shadow-[0_10px_28px_rgba(10,27,46,0.22)] sm:flex sm:items-center">
         <Stat label="Customers" value={String(totals.customers)} color="text-white" />
         <Stat label="New this month" value={String(totals.newThisMonth)} color="text-[#F9A03F]" />
         <Stat label="In pipeline" value={String(totals.inPipeline)} color="text-white" />

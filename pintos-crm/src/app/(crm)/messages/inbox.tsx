@@ -6,7 +6,7 @@ import { ArrowLeft, CheckCircle2, Clock, ExternalLink, MessageSquare, Search } f
 import { getInbox, type InboxItem } from "@/lib/messages/inbox-actions";
 import { ChatThread } from "@/components/chat/chat-thread";
 import { htmlToText, initials, TZ } from "@/lib/format";
-import { Notice } from "@/components/ui";
+import { Notice, BrandRule } from "@/components/ui";
 
 const timeFmt = new Intl.DateTimeFormat("en-US", { hour: "numeric", minute: "2-digit", timeZone: TZ });
 const dayFmt = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", timeZone: TZ });
@@ -65,7 +65,8 @@ export function Inbox({ initialContactId }: { initialContactId: string | null })
       <div className={`mb-3 flex items-end justify-between gap-3 ${open ? "max-md:hidden" : ""}`}>
         <div>
           <h1 className="font-display text-[25px] leading-tight font-extrabold tracking-[-0.3px] text-ink md:text-[27px]">Messages</h1>
-          <p className="mt-0.5 text-[13.5px] font-semibold text-muted">Texts with customers, live from GHL. Replies show up here on their own.</p>
+          <BrandRule />
+          <p className="mt-1.5 text-[13.5px] font-semibold text-muted">Texts with customers, live from GHL. Replies show up here on their own.</p>
         </div>
       </div>
 

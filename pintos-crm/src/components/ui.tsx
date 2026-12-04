@@ -17,10 +17,24 @@ export function PageHeader({ title, subtitle, actions }: { title: string; subtit
     <div className="mb-5 flex flex-wrap items-end justify-between gap-3">
       <div>
         <h1 className="font-display text-[25px] leading-tight font-extrabold tracking-[-0.3px] text-balance text-ink md:text-[27px]">{title}</h1>
-        {subtitle && <div className="mt-0.5 text-[13.5px] font-semibold text-muted">{subtitle}</div>}
+        <BrandRule />
+        {subtitle && <div className="mt-1.5 text-[13.5px] font-semibold text-muted">{subtitle}</div>}
       </div>
       {actions && <div className="flex flex-wrap gap-2">{actions}</div>}
     </div>
+  );
+}
+
+/** The rule under the logo's wordmark (orange line, water drop, orange line), used small under page titles. */
+export function BrandRule({ className = "" }: { className?: string }) {
+  return (
+    <span aria-hidden className={`mt-1.5 flex items-center gap-[5px] ${className}`}>
+      <span className="h-[3px] w-[18px] rounded-full bg-brand" />
+      <svg width="8" height="11" viewBox="0 0 8 11" className="text-sky">
+        <path d="M4 0C4 0 0 4.9 0 7a4 4 0 0 0 8 0C8 4.9 4 0 4 0Z" fill="currentColor" />
+      </svg>
+      <span className="h-[3px] w-[18px] rounded-full bg-brand" />
+    </span>
   );
 }
 
